@@ -527,18 +527,29 @@ func (c *BFTClientImpl) handleMessage(ctx context.Context, msg any) {
 	case *certification.CertificationResponse:
 		c.logger.WithContext(ctx).Info("received CertificationResponse")
 		if err := c.handleCertificationResponse(ctx, mt); err != nil {
-			c.logger.WithContext(ctx).Error("error processing CertificationResponse message", "error", err.Error())
+			c.logResponseError(ctx, "CertificationResponse", err)
 		}
 	case *certification.CertificationResponseV2:
 		c.logger.WithContext(ctx).Info("received CertificationResponseV2")
 		// The envelope is already structurally valid (version, framing). The ordinary
 		// response goes through the unchanged handler; the opaque view is optional.
 		if err := c.handleCertificationResponse(ctx, mt.Legacy()); err != nil {
-			c.logger.WithContext(ctx).Error("error processing CertificationResponseV2 message", "error", err.Error())
+			c.logResponseError(ctx, "CertificationResponseV2", err)
 		}
 	default:
 		c.logger.WithContext(ctx).Info("received unknown message")
 	}
+}
+
+// logResponseError reports a response that could not be processed. A stale certificate is routine:
+// it is counted and logged at DEBUG. Anything else is logged as an error.
+func (c *BFTClientImpl) logResponseError(ctx context.Context, kind string, err error) {
+	if errors.Is(err, ErrStaleUC) {
+		metrics.BFTStaleUCTotal.WithLabelValues(c.shardID.String()).Inc()
+		c.logger.WithContext(ctx).Debug("ignoring a stale unicity certificate (a root that lags)", "message", kind, "reason", err.Error())
+		return
+	}
+	c.logger.WithContext(ctx).Error("error processing "+kind+" message", "error", err.Error())
 }
 
 func (c *BFTClientImpl) handleCertificationResponse(ctx context.Context, cr *certification.CertificationResponse) error {
@@ -588,6 +599,42 @@ func (c *BFTClientImpl) handleCertificationResponse(ctx context.Context, cr *cer
 	return nil
 }
 
+// ErrStaleUC marks an authentic certificate the client has already moved past. A root node that
+// lags behind answers with one. It is refused like any other out-of-sequence certificate (the error
+// also wraps ErrInvalidUCSequence), but it is routine, so it is not logged as a fault.
+var ErrStaleUC = errors.New("stale unicity certificate")
+
+// isStaleUC reports whether uc, already authenticated, is a certificate the client has moved past:
+// an older partition round certified at an older root round, or the held partition round with the
+// same input record re-issued at an earlier root round. A root node that lags behind sends these.
+// It matches the stale class of bft-core's shardnode.ClassifyUC, which the bft-core version used
+// here does not have. Every other ordering, and a different input record for the held partition
+// round, is not stale and is left to types.CheckNonEquivocatingCertificates.
+func isStaleUC(prev, uc *types.UnicityCertificate) bool {
+	if prev == nil || uc == nil || prev.InputRecord == nil || uc.InputRecord == nil {
+		return false
+	}
+	if uc.GetRootRoundNumber() >= prev.GetRootRoundNumber() {
+		return false
+	}
+	switch round, prevRound := uc.GetRoundNumber(), prev.GetRoundNumber(); {
+	case round < prevRound:
+		return true
+	case round == prevRound:
+		ir, err := uc.InputRecord.Bytes()
+		if err != nil {
+			return false
+		}
+		prevIR, err := prev.InputRecord.Bytes()
+		if err != nil {
+			return false
+		}
+		return bytes.Equal(ir, prevIR)
+	default:
+		return false
+	}
+}
+
 func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.UnicityCertificate, tr *certification.TechnicalRecord) error {
 	// Ensure sequential processing of UCs to prevent race conditions
 	c.ucProcessingMutex.Lock()
@@ -621,6 +668,13 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 	}
 
 	if prevLUC != nil {
+		// A certificate already moved past is refused before anything below runs, so no state,
+		// pending request or liveness timestamp changes. Impossible orderings and equivocation
+		// are not stale and still fail the check that follows.
+		if isStaleUC(prevLUC, uc) {
+			return fmt.Errorf("%w: %w: partition round %d at root round %d, held partition round %d at root round %d", ErrStaleUC, ErrInvalidUCSequence,
+				uc.GetRoundNumber(), uc.GetRootRoundNumber(), prevLUC.GetRoundNumber(), prevLUC.GetRootRoundNumber())
+		}
 		if err := types.CheckNonEquivocatingCertificates(prevLUC, uc); err != nil {
 			return fmt.Errorf("%w: %w", ErrInvalidUCSequence, err)
 		}
