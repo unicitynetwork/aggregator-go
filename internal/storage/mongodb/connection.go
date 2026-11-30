@@ -29,6 +29,7 @@ type Storage struct {
 	commitmentStorage       *CommitmentStorage
 	aggregatorRecordStorage *AggregatorRecordStorage
 	blockStorage            *BlockStorage
+	commitmentCountStorage  *CommitmentCountStorage
 	smtStorage              *SmtStorage
 	leadershipStorage       *LeadershipStorage
 	cachedTrustBaseStorage  *CachedTrustBaseStorage
@@ -94,6 +95,7 @@ func NewStorage(ctx context.Context, config config.Config) (*Storage, error) {
 	storage.commitmentStorage = NewCommitmentStorage(database)
 	storage.aggregatorRecordStorage = NewAggregatorRecordStorage(database, finalizationInsertOpts)
 	storage.blockStorage = NewBlockStorage(database)
+	storage.commitmentCountStorage = NewCommitmentCountStorage(database)
 	storage.smtStorage = NewSmtStorage(database, finalizationInsertOpts)
 	storage.leadershipStorage = NewLeadershipStorage(database, config.HA.LockTTLSeconds)
 	storage.cachedTrustBaseStorage = NewCachedTrustBaseStorage(NewTrustBaseStorage(database))
@@ -305,6 +307,11 @@ func (s *Storage) CommitmentQueue() interfaces.CommitmentQueue {
 // AggregatorRecordStorage returns the aggregator record storage implementation
 func (s *Storage) AggregatorRecordStorage() interfaces.AggregatorRecordStorage {
 	return s.aggregatorRecordStorage
+}
+
+// CommitmentCountStorage returns the commitment count storage implementation
+func (s *Storage) CommitmentCountStorage() *CommitmentCountStorage {
+	return s.commitmentCountStorage
 }
 
 // BlockStorage returns the block storage implementation
