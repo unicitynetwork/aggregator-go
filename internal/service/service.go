@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/unicitynetwork/bft-go-base/types"
 
+	"github.com/unicitynetwork/aggregator-go/internal/commitmentcount"
 	"github.com/unicitynetwork/aggregator-go/internal/config"
 	"github.com/unicitynetwork/aggregator-go/internal/logger"
 	"github.com/unicitynetwork/aggregator-go/internal/metrics"
@@ -78,6 +80,25 @@ type AggregatorService struct {
 	leaderSelector                LeaderSelector
 	certificationRequestValidator *signing.CertificationRequestValidator
 	trustBaseValidator            *trustbase.TrustBaseValidator
+
+	// commitmentCounts is optional; set once before serving.
+	commitmentCounts CommitmentCountReader
+	// lastCountWarnNanos is the unix time of the last counter-read warning.
+	lastCountWarnNanos atomic.Int64
+}
+
+// CommitmentCountReader reads the shard's commitment counter.
+type CommitmentCountReader interface {
+	Get(ctx context.Context) (*commitmentcount.Counter, error)
+}
+
+// commitmentCountWarnInterval bounds how often a failing counter read is logged.
+const commitmentCountWarnInterval = time.Minute
+
+// SetCommitmentCountReader makes get_block_height report the commitment count.
+// It is not safe to call while requests are being served.
+func (as *AggregatorService) SetCommitmentCountReader(r CommitmentCountReader) {
+	as.commitmentCounts = r
 }
 
 type LeaderSelector interface {
@@ -542,9 +563,36 @@ func (as *AggregatorService) GetBlockHeight(ctx context.Context) (*api.GetBlockH
 		return nil, fmt.Errorf("failed to get latest block number: %w", err)
 	}
 
-	return &api.GetBlockHeightResponse{
-		BlockNumber: latestBlockNumber,
-	}, nil
+	resp := &api.GetBlockHeightResponse{BlockNumber: latestBlockNumber}
+	if as.commitmentCounts == nil {
+		return resp, nil
+	}
+	counter, err := as.commitmentCounts.Get(ctx)
+	if err != nil {
+		// The height is the contract; the count is an extra and never fails it.
+		as.warnCountReadFailed(ctx, err)
+		return resp, nil
+	}
+	if counter != nil {
+		resp.Commitments = &api.CommitmentCount{
+			Count:               api.NewBigIntFromUint64(counter.Count),
+			CountedThroughBlock: counter.CountedThroughBlock,
+		}
+	}
+	return resp, nil
+}
+
+// warnCountReadFailed logs at most once per commitmentCountWarnInterval, across
+// concurrent requests.
+func (as *AggregatorService) warnCountReadFailed(ctx context.Context, err error) {
+	now := time.Now().UnixNano()
+	last := as.lastCountWarnNanos.Load()
+	if last != 0 && now-last < int64(commitmentCountWarnInterval) {
+		return
+	}
+	if as.lastCountWarnNanos.CompareAndSwap(last, now) && as.logger != nil {
+		as.logger.WarnContext(ctx, "Failed to read commitment count; get_block_height omits it", "error", err.Error())
+	}
 }
 
 // GetBlock retrieves block information

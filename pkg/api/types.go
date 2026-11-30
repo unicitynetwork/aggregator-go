@@ -238,6 +238,16 @@ type GetNoDeletionProofResponse struct {
 // GetBlockHeightResponse represents the get_block_height JSON-RPC response
 type GetBlockHeightResponse struct {
 	BlockNumber *BigInt `json:"blockNumber"`
+	// Commitments is the shard's count of certified leaves since genesis, as
+	// reported by the aggregator. Omitted when the shard has no counter.
+	Commitments *CommitmentCount `json:"commitments,omitempty"`
+}
+
+// CommitmentCount is the number of distinct certified states (leaves) on this
+// shard since genesis, up to and including block CountedThroughBlock.
+type CommitmentCount struct {
+	Count               *BigInt `json:"count"`
+	CountedThroughBlock *BigInt `json:"countedThroughBlock"`
 }
 
 // GetBlockRequest represents the get_block JSON-RPC request

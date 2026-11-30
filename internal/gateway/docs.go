@@ -222,7 +222,7 @@ func GenerateDocsHTML() string {
         <div class="method-section">
             <div class="method-header">get_block_height</div>
             <div class="method-content">
-                <div class="description">Get the current block height (number of the latest block).</div>
+                <div class="description">Get the current block height (number of the latest block). When the shard keeps a commitment count, the result also carries commitments.count (certified leaves on this shard since genesis, reported by the aggregator, not signed) and commitments.countedThroughBlock (the last block it includes, trailing blockNumber slightly).</div>
                 
                 <div class="params-container">
                     <div class="params-section">

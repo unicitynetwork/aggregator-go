@@ -30,7 +30,7 @@ The service provides **executable** interactive API documentation accessible at 
 1. **`certification_request`** - Submit state transition requests
 2. **`get_inclusion_proof.v2`** - Retrieve inclusion proofs for certification requests
 3. **`get_no_deletion_proof`** - Get global no-deletion proofs
-4. **`get_block_height`** - Get current blockchain height
+4. **`get_block_height`** - Get current blockchain height and, when available, the shard commitment count
 5. **`get_block`** - Retrieve block information
 6. **`get_block_records`** - Get all certification requests in a block
 

@@ -458,11 +458,14 @@ Retrieve the current blockchain height.
 {
   "jsonrpc": "2.0",
   "result": {
-    "blockNumber": "123"
+    "blockNumber": "123",
+    "commitments": {"count": "4021", "countedThroughBlock": "122"}
   },
   "id": 3
 }
 ```
+
+`blockNumber` is the latest finalized block. `commitments.count` is the number of distinct certified states (leaves) on this shard since genesis, as reported by the aggregator (no signature covers it), and `countedThroughBlock` is the last block it includes; it trails `blockNumber` by a block or so and stops advancing if the counter stalls. `commitments` is absent when the shard has no counter yet or counting is not enabled.
 
 #### `get_block`
 Retrieve detailed information about a specific block.
