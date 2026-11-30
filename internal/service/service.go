@@ -573,7 +573,8 @@ func (as *AggregatorService) GetBlockHeight(ctx context.Context) (*api.GetBlockH
 		as.warnCountReadFailed(ctx, err)
 		return resp, nil
 	}
-	if counter != nil {
+	// A counter that names no block is not a count to report.
+	if counter != nil && counter.CountedThroughBlock != nil {
 		resp.Commitments = &api.CommitmentCount{
 			Count:               api.NewBigIntFromUint64(counter.Count),
 			CountedThroughBlock: counter.CountedThroughBlock,

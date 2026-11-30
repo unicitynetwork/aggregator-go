@@ -96,3 +96,13 @@ func TestGetBlockHeight_ReaderErrorKeepsHeight(t *testing.T) {
 	wg.Wait()
 	require.Equal(t, int64(8), reader.calls.Load())
 }
+
+func TestGetBlockHeight_CounterWithoutBlockOmitsCommitments(t *testing.T) {
+	svc := newHeightService(t, 12)
+	svc.SetCommitmentCountReader(&stubCountReader{counter: &commitmentcount.Counter{Count: 5}})
+
+	resp, err := svc.GetBlockHeight(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "12", resp.BlockNumber.String())
+	require.Nil(t, resp.Commitments)
+}
