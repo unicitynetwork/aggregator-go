@@ -187,6 +187,7 @@ The service is configured via environment variables:
 | `PRECOLLECTOR_GRACE_PERIOD` | Extra wait before cutting a precollected round snapshot | `0s` |
 | `SKIP_DUPLICATE_CHECK` | Skip the finalized-record lookup on submit | `true` |
 | `PARENT_COLLECT_PHASE_DURATION` | Collection window before proposing a round in `parent` mode | `200ms` |
+| `COMMITMENT_COUNT_ENABLED` | Keep the shard's count of certified leaves since genesis, reported by `get_block_height` (`standalone`/`bft-shard` with `BFT_ENABLED=true`; only the HA leader advances it) | `true` |
 
 ### Storage Configuration
 | Variable | Description | Default |

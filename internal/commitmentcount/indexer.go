@@ -3,20 +3,39 @@ package commitmentcount
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"math/big"
 	"sync"
 	"time"
 
+	"github.com/unicitynetwork/aggregator-go/internal/config"
 	"github.com/unicitynetwork/aggregator-go/internal/logger"
+	"github.com/unicitynetwork/aggregator-go/internal/metrics"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
 const (
-	defaultPageSize  = 10_000
-	stallLogInterval = time.Minute
+	defaultPageSize      = 10_000
+	defaultSweepInterval = 5 * time.Second
+	stallLogInterval     = time.Minute
+	stepWarnInterval     = time.Minute
 )
+
+// Enabled reports whether this node keeps the commitment count: BFT is
+// enabled, the mode is standalone or bft-shard, and COMMITMENT_COUNT_ENABLED
+// is on.
+func Enabled(cfg *config.Config) bool {
+	if cfg == nil || !cfg.BFT.Enabled || !cfg.CommitmentCount.Enabled {
+		return false
+	}
+	switch cfg.Sharding.Mode {
+	case config.ShardingModeStandalone, config.ShardingModeBFTShard:
+		return true
+	}
+	return false
+}
 
 // Store is the counter's storage as the indexer uses it.
 type Store interface {
@@ -42,7 +61,7 @@ type LatestFinalized func(ctx context.Context) (*api.BigInt, error)
 // Options tune the walk.
 type Options struct {
 	PageSize      int                            // blocks read per step; 0 means 10,000
-	SweepInterval time.Duration                  // pause between sweeps once caught up
+	SweepInterval time.Duration                  // Run steps at least this often; 0 means 5 s
 	PageYield     time.Duration                  // pause between pages while catching up
 	Active        func(ctx context.Context) bool // nil means always; false skips the step
 }
@@ -66,10 +85,13 @@ type Indexer struct {
 	log    *slog.Logger
 	now    func() time.Time
 
-	mu               sync.Mutex // guards the fields below: metrics read Status from another goroutine
-	status           Status
-	stallLoggedBlock string
-	stallLoggedAt    time.Time
+	nudge chan struct{} // capacity 1: pending nudges coalesce
+
+	mu            sync.Mutex // guards the fields below: metrics read Status from another goroutine
+	status        Status
+	stallSince    time.Time // when the walk first stopped before status.StalledBefore
+	stallLoggedAt time.Time // when that stall was last logged; zero when not yet
+	stepWarnedAt  time.Time // when a failing step was last logged
 }
 
 // NewIndexer creates an indexer over store, bounded by latest.
@@ -77,13 +99,117 @@ func NewIndexer(store Store, latest LatestFinalized, opts Options, log *logger.L
 	if opts.PageSize <= 0 {
 		opts.PageSize = defaultPageSize
 	}
+	if opts.SweepInterval <= 0 {
+		opts.SweepInterval = defaultSweepInterval
+	}
 	return &Indexer{
 		store:  store,
 		latest: latest,
 		opts:   opts,
 		log:    log.WithComponent("commitment-count"),
 		now:    time.Now,
+		nudge:  make(chan struct{}, 1),
 	}
+}
+
+// Nudge asks Run to step now instead of at the next sweep. It never blocks:
+// a nudge made while another is pending is merged into it.
+func (ix *Indexer) Nudge() {
+	select {
+	case ix.nudge <- struct{}{}:
+	default:
+	}
+}
+
+// Run advances the counter until ctx is done. It waits for a nudge or the
+// next sweep, then steps page after page, pausing PageYield between pages,
+// until a step counts nothing. A failing step is retried on the next wake and
+// logged as a warning at most once a minute. The metrics gauges are set from
+// Status after every step.
+func (ix *Indexer) Run(ctx context.Context) {
+	sweep := time.NewTicker(ix.opts.SweepInterval)
+	defer sweep.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ix.nudge:
+		case <-sweep.C:
+		}
+		ix.catchUp(ctx)
+	}
+}
+
+// catchUp steps while steps count blocks.
+func (ix *Indexer) catchUp(ctx context.Context) {
+	for ctx.Err() == nil {
+		n, err := ix.Step(ctx)
+		ix.setGauges()
+		if err != nil {
+			if ctx.Err() == nil {
+				ix.warnStepFailed(ctx, err)
+			}
+			return
+		}
+		if n == 0 || !ix.pause(ctx, ix.opts.PageYield) {
+			return
+		}
+	}
+}
+
+// pause waits d, or less when ctx ends; false when ctx ended.
+func (ix *Indexer) pause(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func (ix *Indexer) warnStepFailed(ctx context.Context, err error) {
+	now := ix.now()
+	ix.mu.Lock()
+	logIt := ix.stepWarnedAt.IsZero() || now.Sub(ix.stepWarnedAt) >= stepWarnInterval
+	if logIt {
+		ix.stepWarnedAt = now
+	}
+	ix.mu.Unlock()
+	if logIt {
+		ix.log.WarnContext(ctx, "Commitment count step failed; retrying on the next wake", "error", err.Error())
+	}
+}
+
+// setGauges publishes Status. Block and lag are left as they are while no
+// counter is known.
+func (ix *Indexer) setGauges() {
+	st := ix.Status()
+	if st.CountedThroughBlock != nil {
+		metrics.CommitmentCountBlock.Set(bigFloat(st.CountedThroughBlock.Int))
+		if st.LatestFinalized != nil {
+			lag := new(big.Int).Sub(st.LatestFinalized.Int, st.CountedThroughBlock.Int)
+			if lag.Sign() < 0 {
+				// Another indexer moved the counter past the head this one read.
+				lag.SetInt64(0)
+			}
+			metrics.CommitmentCountLagBlocks.Set(bigFloat(lag))
+		}
+	}
+	stalled := 0.0
+	if st.StalledBefore != nil {
+		stalled = 1
+	}
+	metrics.CommitmentCountStalled.Set(stalled)
+}
+
+func bigFloat(b *big.Int) float64 {
+	f, _ := new(big.Float).SetInt(b).Float64()
+	return f
 }
 
 // Step advances through at most one page. Returns how many blocks it counted.
@@ -151,9 +277,9 @@ func (ix *Indexer) Step(ctx context.Context) (int, error) {
 	var through *api.BigInt
 	n, stalled := 0, false
 	for i, l := range links {
-		hash, reason := follows(l, genesis && i == 0, prevHash)
+		certPrev, hash, reason := follows(l, genesis && i == 0, prevHash)
 		if reason != "" {
-			ix.stall(ctx, l.Number, reason)
+			ix.stall(ctx, l.Number, reason, certPrev, prevHash)
 			stalled = true
 			break
 		}
@@ -199,23 +325,24 @@ func (ix *Indexer) Status() Status {
 }
 
 // follows reports whether block l links onto the walk, returning l's
-// certificate hash, or why it does not link. first means l is the lowest
-// finalized block and no counter exists yet: it must then be genesis.
-func follows(l BlockLink, first bool, prevHash []byte) ([]byte, string) {
+// certificate hash, or why it does not link. It also returns l's certificate
+// previous hash when it could be read. first means l is the lowest finalized
+// block and no counter exists yet: it must then be genesis.
+func follows(l BlockLink, first bool, prevHash []byte) (prev, hash []byte, reason string) {
 	prev, hash, err := inputRecordHashes(l.UnicityCertificate)
 	switch {
 	case err != nil:
-		return nil, err.Error()
+		return nil, nil, err.Error()
 	case first && len(prev) != 0:
-		return nil, "the lowest finalized block is not genesis: its certificate has a previous hash"
+		return prev, nil, "the lowest finalized block is not genesis: its certificate has a previous hash"
 	case !first && !bytes.Equal(prev, prevHash):
-		return nil, "its certificate previous hash does not equal the last counted block's certificate hash"
+		return prev, nil, "its certificate previous hash does not equal the last counted block's certificate hash"
 	case l.ProposalID == "":
 		// get_block_records filters on proposalId, and "" never matches the
 		// absent field, so this block's records cannot be identified.
-		return nil, "the finalized block has no proposalId"
+		return prev, nil, "the finalized block has no proposalId"
 	}
-	return hash, ""
+	return prev, hash, ""
 }
 
 func (ix *Indexer) stalled() bool {
@@ -224,22 +351,39 @@ func (ix *Indexer) stalled() bool {
 	return ix.status.StalledBefore != nil
 }
 
-// stall marks the walk stopped before block `before` and logs why, at most
-// once a minute for the same block.
-func (ix *Indexer) stall(ctx context.Context, before *api.BigInt, reason string) {
-	block := before.String()
+// stall marks the walk stopped before block `before` and logs why: a warning
+// when it first stops there, then, while the stall persists, an error at most
+// once a minute. certPrev is that block's certificate previous hash and
+// counted the last counted block's certificate hash (nil before genesis).
+func (ix *Indexer) stall(ctx context.Context, before *api.BigInt, reason string, certPrev, counted []byte) {
 	now := ix.now()
 	ix.mu.Lock()
-	ix.status.StalledBefore = cloneBig(before)
-	logIt := block != ix.stallLoggedBlock || now.Sub(ix.stallLoggedAt) >= stallLogInterval
-	if logIt {
-		ix.stallLoggedBlock, ix.stallLoggedAt = block, now
+	if ix.status.StalledBefore == nil || ix.status.StalledBefore.Cmp(before.Int) != 0 {
+		ix.status.StalledBefore = cloneBig(before)
+		ix.stallSince, ix.stallLoggedAt = now, time.Time{}
 	}
+	first := ix.stallLoggedAt.IsZero()
+	logIt := first || now.Sub(ix.stallLoggedAt) >= stallLogInterval
+	if logIt {
+		ix.stallLoggedAt = now
+	}
+	stalledFor := now.Sub(ix.stallSince)
 	ix.mu.Unlock()
-	if logIt {
-		ix.log.WarnContext(ctx, "Commitment count stalled before a finalized block that does not link",
-			"block", block, "reason", reason)
+	if !logIt {
+		return
 	}
+	attrs := []any{
+		"block", before.String(),
+		"reason", reason,
+		"certificatePreviousHash", hex.EncodeToString(certPrev),
+		"countedBlockHash", hex.EncodeToString(counted),
+	}
+	if first {
+		ix.log.WarnContext(ctx, "Commitment count stalled before a finalized block that does not link", attrs...)
+		return
+	}
+	ix.log.ErrorContext(ctx, "Commitment count has been stalled for over a minute before a finalized block that does not link",
+		append(attrs, "stalledFor", stalledFor.Round(time.Second).String())...)
 }
 
 func cloneBig(b *api.BigInt) *api.BigInt {

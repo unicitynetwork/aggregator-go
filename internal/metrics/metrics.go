@@ -531,4 +531,27 @@ var (
 			Help: "Total leadership changes (gain or loss).",
 		},
 	)
+
+	// The commitment count gauges are set after each indexer step on this
+	// node; only the node that steps (the HA leader) keeps them current.
+	CommitmentCountBlock = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "aggregator_commitment_count_block",
+			Help: "Last finalized block the shard's commitment count includes (countedThroughBlock).",
+		},
+	)
+
+	CommitmentCountLagBlocks = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "aggregator_commitment_count_lag_blocks",
+			Help: "Latest finalized block minus the block the commitment count includes.",
+		},
+	)
+
+	CommitmentCountStalled = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "aggregator_commitment_count_stalled",
+			Help: "1 while the commitment count is stopped before a finalized block whose certificate does not link, else 0.",
+		},
+	)
 )
