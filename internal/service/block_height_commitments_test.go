@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -20,7 +21,11 @@ type heightBlockStorage struct {
 	latest *api.BigInt
 }
 
-func (s *heightBlockStorage) GetLatestNumber(context.Context) (*api.BigInt, error) {
+// GetLatestNumber fails on an ended context, as the MongoDB store does.
+func (s *heightBlockStorage) GetLatestNumber(ctx context.Context) (*api.BigInt, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return s.latest, nil
 }
 
@@ -33,6 +38,15 @@ type stubCountReader struct {
 func (r *stubCountReader) Get(context.Context) (*commitmentcount.Counter, error) {
 	r.calls.Add(1)
 	return r.counter, r.err
+}
+
+// blockingCountReader blocks until its context ends, like a counter read
+// stuck on a slow database.
+type blockingCountReader struct{}
+
+func (blockingCountReader) Get(ctx context.Context) (*commitmentcount.Counter, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
 }
 
 func newHeightService(t *testing.T, height uint64) *AggregatorService {
@@ -214,4 +228,20 @@ func TestGetBlockHeight_ReadsCounterBeforeHeight(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, resp.Commitments)
 	require.Equal(t, []string{"counter", "height"}, calls)
+}
+
+func TestGetBlockHeight_SlowCounterReadLeavesTimeForHeight(t *testing.T) {
+	defer func(d time.Duration) { commitmentCountReadTimeout = d }(commitmentCountReadTimeout)
+	commitmentCountReadTimeout = 20 * time.Millisecond
+
+	svc := newHeightService(t, 12)
+	svc.SetCommitmentCountReader(blockingCountReader{})
+
+	// The method's own budget, far longer than the counter read's bound.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	resp, err := svc.GetBlockHeight(ctx)
+	require.NoError(t, err, "a slow counter read must not use up the height's time")
+	require.Equal(t, "12", resp.BlockNumber.String())
+	require.Nil(t, resp.Commitments)
 }

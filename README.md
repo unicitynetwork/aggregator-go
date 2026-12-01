@@ -466,7 +466,7 @@ Retrieve the current blockchain height.
 }
 ```
 
-`blockNumber` is the latest finalized block. `commitments.count` is the number of distinct certified states (leaves) on this shard since genesis, as reported by the aggregator (no signature covers it), and `countedThroughBlock` is the last block it includes; it trails `blockNumber` by a block or so and stops advancing if the counter stalls. `commitments` is absent when the shard has no counter yet, when counting is not enabled, and when the counter is ahead of `blockNumber` (left over from another chain, see `commitment_count` under [Database Collections](#database-collections)), so `countedThroughBlock` never exceeds `blockNumber`.
+`blockNumber` is the latest finalized block. `commitments.count` is the number of distinct certified states (leaves) on this shard since genesis, as reported by the aggregator (no signature covers it), and `countedThroughBlock` is the last block it includes; it trails `blockNumber` by a block or so and stops advancing if the counter stalls. `commitments` is absent when the shard has no counter yet, when counting is not enabled, and when the counter is ahead of `blockNumber` (left over from another chain, see `commitment_count` under [Database Collections](#database-collections)), so `countedThroughBlock` never exceeds `blockNumber`. It is also absent when reading the counter fails or takes longer than a second: the height is answered either way.
 
 #### `get_block`
 Retrieve detailed information about a specific block.

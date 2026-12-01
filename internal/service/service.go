@@ -97,6 +97,12 @@ type CommitmentCountReader interface {
 // omitted the commitment count.
 const commitmentCountWarnInterval = time.Minute
 
+// commitmentCountReadTimeout bounds get_block_height's counter read, so a slow
+// read leaves the method's deadline to the height, which the answer needs. A
+// read that runs out omits the count. The read is one document by _id. A var
+// so tests can shorten it.
+var commitmentCountReadTimeout = time.Second
+
 // SetCommitmentCountReader makes get_block_height report the commitment count.
 // It is not safe to call while requests are being served.
 func (as *AggregatorService) SetCommitmentCountReader(r CommitmentCountReader) {
@@ -568,7 +574,9 @@ func (as *AggregatorService) GetBlockHeight(ctx context.Context) (*api.GetBlockH
 		counterErr error
 	)
 	if as.commitmentCounts != nil {
-		counter, counterErr = as.commitmentCounts.Get(ctx)
+		readCtx, cancel := context.WithTimeout(ctx, commitmentCountReadTimeout)
+		counter, counterErr = as.commitmentCounts.Get(readCtx)
+		cancel()
 	}
 
 	latestBlockNumber, err := as.storage.BlockStorage().GetLatestNumber(ctx)
