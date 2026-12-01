@@ -21,6 +21,7 @@ const (
 	defaultSweepInterval = 5 * time.Second
 	stallLogInterval     = time.Minute
 	stepWarnInterval     = time.Minute
+	maxRetryBackoff      = time.Minute // the longest Run waits after failed steps
 )
 
 // Enabled reports whether this node keeps the commitment count: BFT is
@@ -60,7 +61,7 @@ type LatestFinalized func(ctx context.Context) (*api.BigInt, error)
 
 // Options tune the walk.
 type Options struct {
-	PageSize      int                            // blocks read per step; 0 means 10,000
+	PageSize      int                            // most blocks read per step; 0 means 10,000
 	SweepInterval time.Duration                  // Run steps at least this often; 0 means 5 s
 	PageYield     time.Duration                  // pause between pages while catching up
 	Active        func(ctx context.Context) bool // nil means always; false skips the step
@@ -92,6 +93,15 @@ type Indexer struct {
 	stallSince    time.Time // when the walk first stopped before status.StalledBefore
 	stallLoggedAt time.Time // when that stall was last logged; zero when not yet
 	stepWarnedAt  time.Time // when a failing step was last logged
+
+	// Run's response to failing steps. pageLimit is the page the next step
+	// reads while not stalled: Options.PageSize, halved by each failed step and
+	// doubled back by each successful one. backoff is the wait after the last
+	// failed step and retryAt the time before which Run does not step; both
+	// are zero after a successful step.
+	pageLimit int
+	backoff   time.Duration
+	retryAt   time.Time
 }
 
 // NewIndexer creates an indexer over store, bounded by latest.
@@ -103,12 +113,13 @@ func NewIndexer(store Store, latest LatestFinalized, opts Options, log *logger.L
 		opts.SweepInterval = defaultSweepInterval
 	}
 	return &Indexer{
-		store:  store,
-		latest: latest,
-		opts:   opts,
-		log:    log.WithComponent("commitment-count"),
-		now:    time.Now,
-		nudge:  make(chan struct{}, 1),
+		store:     store,
+		latest:    latest,
+		opts:      opts,
+		log:       log.WithComponent("commitment-count"),
+		now:       time.Now,
+		nudge:     make(chan struct{}, 1),
+		pageLimit: opts.PageSize,
 	}
 }
 
@@ -123,9 +134,16 @@ func (ix *Indexer) Nudge() {
 
 // Run advances the counter until ctx is done. It waits for a nudge or the
 // next sweep, then steps page after page, pausing PageYield between pages,
-// until a step counts nothing. A failing step is retried on the next wake and
-// logged as a warning at most once a minute. The metrics gauges are set from
-// Status after every step.
+// until a step counts nothing. The metrics gauges are set from Status after
+// every step.
+//
+// A failed step is logged as a warning at most once a minute and backs off:
+// Run ignores nudges and sweeps until the sweep interval has passed, twice
+// that after a second consecutive failure, and so on up to a minute. Each
+// consecutive failure also halves the page the next step reads, down to one
+// block, and each successful step doubles it back up to PageSize: a page too
+// dense to read within the server's time limit is retried smaller instead of
+// failing the same way at the round rate. A successful step ends the backoff.
 func (ix *Indexer) Run(ctx context.Context) {
 	sweep := time.NewTicker(ix.opts.SweepInterval)
 	defer sweep.Stop()
@@ -135,6 +153,9 @@ func (ix *Indexer) Run(ctx context.Context) {
 			return
 		case <-ix.nudge:
 		case <-sweep.C:
+		}
+		if ix.backingOff() {
+			continue
 		}
 		ix.catchUp(ctx)
 	}
@@ -147,14 +168,48 @@ func (ix *Indexer) catchUp(ctx context.Context) {
 		ix.setGauges()
 		if err != nil {
 			if ctx.Err() == nil {
-				ix.warnStepFailed(ctx, err)
+				ix.stepFailed(ctx, err)
 			}
 			return
 		}
+		ix.stepSucceeded()
 		if n == 0 || !ix.pause(ctx, ix.opts.PageYield) {
 			return
 		}
 	}
+}
+
+// backingOff reports whether a failed step's retry time is still ahead.
+func (ix *Indexer) backingOff() bool {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	return !ix.retryAt.IsZero() && ix.now().Before(ix.retryAt)
+}
+
+// stepFailed backs off and shrinks the next page, then warns.
+func (ix *Indexer) stepFailed(ctx context.Context, err error) {
+	ix.mu.Lock()
+	if ix.backoff == 0 {
+		ix.backoff = ix.opts.SweepInterval
+	} else {
+		ix.backoff *= 2
+	}
+	if ix.backoff > maxRetryBackoff {
+		ix.backoff = maxRetryBackoff
+	}
+	ix.retryAt = ix.now().Add(ix.backoff)
+	ix.pageLimit = max(ix.pageLimit/2, 1)
+	backoff, pageLimit := ix.backoff, ix.pageLimit
+	ix.mu.Unlock()
+	ix.warnStepFailed(ctx, err, backoff, pageLimit)
+}
+
+// stepSucceeded ends any backoff and grows the next page back toward PageSize.
+func (ix *Indexer) stepSucceeded() {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	ix.backoff, ix.retryAt = 0, time.Time{}
+	ix.pageLimit = min(ix.pageLimit*2, ix.opts.PageSize)
 }
 
 // pause waits d, or less when ctx ends; false when ctx ended.
@@ -172,7 +227,7 @@ func (ix *Indexer) pause(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func (ix *Indexer) warnStepFailed(ctx context.Context, err error) {
+func (ix *Indexer) warnStepFailed(ctx context.Context, err error, retryIn time.Duration, pageLimit int) {
 	now := ix.now()
 	ix.mu.Lock()
 	logIt := ix.stepWarnedAt.IsZero() || now.Sub(ix.stepWarnedAt) >= stepWarnInterval
@@ -181,7 +236,8 @@ func (ix *Indexer) warnStepFailed(ctx context.Context, err error) {
 	}
 	ix.mu.Unlock()
 	if logIt {
-		ix.log.WarnContext(ctx, "Commitment count step failed; retrying on the next wake", "error", err.Error())
+		ix.log.WarnContext(ctx, "Commitment count step failed; retrying after a backoff",
+			"error", err.Error(), "retryIn", retryIn.String(), "nextPageLimit", pageLimit)
 	}
 }
 
@@ -214,10 +270,12 @@ func bigFloat(b *big.Int) float64 {
 
 // Step advances through at most one page. Returns how many blocks it counted.
 //
-// It writes the counter by compare-and-set against the value it read, so a
-// step that loses to another indexer counts nothing; the next step re-reads.
-// A block that does not link stalls the walk before it: the blocks before it
-// are still written, and while stalled each step reads a single block.
+// The page is PageSize blocks, or fewer while Run is recovering from failed
+// steps. It writes the counter by compare-and-set against the value it read,
+// so a step that loses to another indexer counts nothing; the next step
+// re-reads. A block that does not link stalls the walk before it: the blocks
+// before it are still written, and while stalled each step reads a single
+// block.
 func (ix *Indexer) Step(ctx context.Context) (int, error) {
 	if ix.opts.Active != nil && !ix.opts.Active(ctx) {
 		return 0, nil
@@ -253,11 +311,7 @@ func (ix *Indexer) Step(ctx context.Context) (int, error) {
 		}
 	}
 
-	limit := ix.opts.PageSize
-	if ix.stalled() {
-		limit = 1
-	}
-	links, err := ix.store.FinalizedLinksAfter(ctx, after, latest, limit)
+	links, err := ix.store.FinalizedLinksAfter(ctx, after, latest, ix.nextPageLimit())
 	if err != nil {
 		return 0, fmt.Errorf("reading finalized block links: %w", err)
 	}
@@ -345,10 +399,15 @@ func follows(l BlockLink, first bool, prevHash []byte) (prev, hash []byte, reaso
 	return prev, hash, ""
 }
 
-func (ix *Indexer) stalled() bool {
+// nextPageLimit is the page the next step reads: one block while stalled,
+// else the current page limit.
+func (ix *Indexer) nextPageLimit() int {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	return ix.status.StalledBefore != nil
+	if ix.status.StalledBefore != nil {
+		return 1
+	}
+	return ix.pageLimit
 }
 
 // stall marks the walk stopped before block `before` and logs why: a warning

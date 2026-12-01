@@ -20,6 +20,13 @@ import (
 const (
 	commitmentCountCollection = "commitment_count"
 	commitmentCountDocID      = "since_genesis"
+
+	// commitmentCountMaxTime is the server's time limit (maxTimeMS) for one
+	// link read or record count. It is below the default 30 s socket timeout
+	// (MONGODB_SOCKET_TIMEOUT), so the server stops a query the client has
+	// given up on instead of scanning on; the indexer then retries with a
+	// smaller page.
+	commitmentCountMaxTime = 20 * time.Second
 )
 
 // CommitmentCountStorage keeps the per-shard count of leaves certified since genesis.
@@ -140,7 +147,8 @@ func (s *CommitmentCountStorage) FinalizedLinksAfter(ctx context.Context, after,
 	opts := options.Find().
 		SetSort(bson.D{{Key: "index", Value: 1}}).
 		SetLimit(int64(limit)).
-		SetProjection(bson.M{"index": 1, "proposalId": 1, "unicityCertificate": 1})
+		SetProjection(bson.M{"index": 1, "proposalId": 1, "unicityCertificate": 1}).
+		SetMaxTime(commitmentCountMaxTime)
 	cursor, err := s.blockCollection.Find(ctx, bson.M{"index": index, "finalized": true}, opts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to find finalized block links: %w", err)
@@ -188,7 +196,7 @@ func (s *CommitmentCountStorage) CountRecordsByBlockProposal(ctx context.Context
 			"n":   bson.M{"$sum": 1},
 		}}},
 	}
-	cursor, err := s.recordCollection.Aggregate(ctx, pipeline)
+	cursor, err := s.recordCollection.Aggregate(ctx, pipeline, options.Aggregate().SetMaxTime(commitmentCountMaxTime))
 	if err != nil {
 		return nil, fmt.Errorf("failed to count records by block and proposal: %w", err)
 	}

@@ -5,9 +5,12 @@ import (
 	"context"
 	"fmt"
 	"math/big"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/event"
+	"go.mongodb.org/mongo-driver/mongo/options"
 
 	"github.com/unicitynetwork/aggregator-go/internal/commitmentcount"
 	"github.com/unicitynetwork/aggregator-go/internal/models"
@@ -144,4 +147,35 @@ func TestCommitmentCount_CountRecordsByBlockProposal(t *testing.T) {
 	got, err = s.CountRecordsByBlockProposal(ctx, ccBig(8), ccBig(9))
 	require.NoError(t, err)
 	require.Equal(t, map[commitmentcount.BlockProposal]uint64{{Block: "9", ProposalID: "p2"}: 1}, got, "after is exclusive")
+}
+
+// The link read and the record count carry a server time limit below the
+// default 30 s socket timeout, so the server stops a query the client has
+// given up on instead of scanning on.
+func TestCommitmentCount_ReadsCarryServerTimeLimit(t *testing.T) {
+	var mu sync.Mutex
+	maxTimeMS := map[string][]int64{} // command name -> maxTimeMS sent, -1 when absent
+	monitor := &event.CommandMonitor{Started: func(_ context.Context, e *event.CommandStartedEvent) {
+		if e.CommandName != "find" && e.CommandName != "aggregate" {
+			return
+		}
+		v, ok := e.Command.Lookup("maxTimeMS").AsInt64OK()
+		if !ok {
+			v = -1
+		}
+		mu.Lock()
+		maxTimeMS[e.CommandName] = append(maxTimeMS[e.CommandName], v)
+		mu.Unlock()
+	}}
+	s := NewCommitmentCountStorage(setupAggregatorRecordTestDBWithOptions(t, options.Client().SetMonitor(monitor)))
+	ctx := context.Background()
+
+	_, err := s.FinalizedLinksAfter(ctx, nil, ccBig(10), 10)
+	require.NoError(t, err)
+	_, err = s.CountRecordsByBlockProposal(ctx, nil, ccBig(10))
+	require.NoError(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, map[string][]int64{"find": {20_000}, "aggregate": {20_000}}, maxTimeMS)
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/config"
 	"github.com/unicitynetwork/aggregator-go/internal/logger"
 	"github.com/unicitynetwork/aggregator-go/internal/metrics"
+	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
 // testClock is a settable clock safe to read from Run's goroutine.
@@ -266,31 +267,197 @@ func (s *failingStore) Get(ctx context.Context) (*Counter, error) {
 	return s.fakeStore.Get(ctx)
 }
 
+// countFailingStore fails CountRecordsByBlockProposal while fail is set,
+// after the page's link read has recorded its limit: a slow aggregation over
+// a dense page, as the step sees it.
+type countFailingStore struct {
+	*fakeStore
+	fail     atomic.Bool
+	failures atomic.Int32
+}
+
+func (s *countFailingStore) CountRecordsByBlockProposal(ctx context.Context, after, through *api.BigInt) (map[BlockProposal]uint64, error) {
+	if s.fail.Load() {
+		s.failures.Add(1)
+		return nil, errors.New("operation exceeded time limit")
+	}
+	return s.fakeStore.CountRecordsByBlockProposal(ctx, after, through)
+}
+
+// settle returns once Run has handled whatever woke it before the call. Run
+// takes a nudge only between steps, so once the second of two nudges is
+// taken, the first has been handled.
+func settle(t *testing.T, ix *Indexer) {
+	t.Helper()
+	for i := 0; i < 2; i++ {
+		ix.Nudge()
+		require.Eventually(t, func() bool { return len(ix.nudge) == 0 }, 5*time.Second, time.Millisecond, "Run did not take a nudge")
+	}
+}
+
+// requireFailures waits until failures reports n, then checks it stays there
+// while Run handles two more nudges.
+func requireFailures(t *testing.T, ix *Indexer, failures func() int32, n int32, msg string) {
+	t.Helper()
+	require.Eventually(t, func() bool { return failures() >= n }, 5*time.Second, time.Millisecond, msg)
+	settle(t, ix)
+	require.Equal(t, n, failures(), msg)
+}
+
+// retryAfter checks that, once the failure count has reached failed, Run
+// does not step before wait has passed on the clock and steps once it has.
+func retryAfter(t *testing.T, ix *Indexer, clock *testClock, failures func() int32, failed int32, wait time.Duration) {
+	t.Helper()
+	requireFailures(t, ix, failures, failed, "nudges right after a failed step do not step again")
+	clock.Add(wait - time.Nanosecond)
+	settle(t, ix)
+	require.Equal(t, failed, failures(), "no step before the retry time (%s after the failure)", wait)
+	clock.Add(time.Nanosecond)
+	ix.Nudge()
+	require.Eventually(t, func() bool { return failures() > failed }, 5*time.Second, time.Millisecond, "a nudge at the retry time (%s) steps", wait)
+}
+
 func TestRun_StepErrorWarnsAtMostOnceAMinuteAndRetries(t *testing.T) {
 	inner, want := linkedChain(t, 7, 12)
 	s := &failingStore{fakeStore: inner}
 	s.fail.Store(true)
+	failures := s.failures.Load
 	h := &recordingHandler{}
 	ix := NewIndexer(s, (&latestFn{n: 12}).get, Options{PageSize: 2, SweepInterval: 2 * time.Millisecond}, &logger.Logger{Logger: slog.New(h)})
 	clock := newTestClock()
 	ix.now = clock.Now
 	startRun(t, ix)
 
-	require.Eventually(t, func() bool { return s.failures.Load() >= 5 }, 5*time.Second, time.Millisecond)
+	// retry lets the next attempt through: the backoff after failure k is
+	// 2 ms << (k-1), under 2 s through the tenth failure, and the attempts
+	// below stay within a minute of the warning before them.
+	retry := func() {
+		t.Helper()
+		n := failures()
+		settle(t, ix) // the failure's backoff is in place before the clock moves
+		clock.Add(2 * time.Second)
+		require.Eventually(t, func() bool { return failures() > n }, 5*time.Second, time.Millisecond)
+	}
+
+	require.Eventually(t, func() bool { return failures() >= 1 }, 5*time.Second, time.Millisecond)
+	for i := 0; i < 4; i++ {
+		retry()
+	}
 	warnings := h.warnings()
 	require.Len(t, warnings, 1, "one warning a minute however often the step fails")
 	require.Contains(t, warnings[0], "mongo is down")
 
 	clock.Add(time.Minute)
 	require.Eventually(t, func() bool { return len(h.warnings()) == 2 }, 5*time.Second, time.Millisecond, "warned again after a minute")
-	failures := s.failures.Load()
-	require.Eventually(t, func() bool { return s.failures.Load() >= failures+5 }, 5*time.Second, time.Millisecond)
+	for i := 0; i < 5; i++ {
+		retry()
+	}
 	require.Len(t, h.warnings(), 2)
 
 	s.fail.Store(false)
-	require.Eventually(t, counterThrough(inner, 12), 5*time.Second, time.Millisecond, "a failed step is retried on the next wake")
+	settle(t, ix)
+	clock.Add(maxRetryBackoff) // past any backoff
+	require.Eventually(t, counterThrough(inner, 12), 5*time.Second, time.Millisecond, "a failed step is retried once its backoff has passed")
 	requireCounter(t, inner, 12, hash(12), want)
 	require.Empty(t, h.atLevel(slog.LevelError))
+}
+
+func TestRun_FailedStepBacksOff(t *testing.T) {
+	t.Run("wakes wait for a retry time that doubles up to a minute", func(t *testing.T) {
+		inner, _ := linkedChain(t, 7, 12)
+		s := &failingStore{fakeStore: inner}
+		s.fail.Store(true)
+		ix := NewIndexer(s, (&latestFn{n: 12}).get, Options{PageSize: 2, SweepInterval: 5 * time.Second}, testLogger(t))
+		clock := newTestClock()
+		ix.now = clock.Now
+		startRun(t, ix)
+
+		ix.Nudge()
+		for i, wait := range []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second, time.Minute, time.Minute} {
+			retryAfter(t, ix, clock, s.failures.Load, int32(i+1), wait)
+		}
+	})
+
+	t.Run("a tick after the retry time steps", func(t *testing.T) {
+		inner, _ := linkedChain(t, 7, 12)
+		s := &failingStore{fakeStore: inner}
+		s.fail.Store(true)
+		ix := NewIndexer(s, (&latestFn{n: 12}).get, Options{PageSize: 2, SweepInterval: 5 * time.Millisecond}, testLogger(t))
+		clock := newTestClock()
+		ix.now = clock.Now
+		startRun(t, ix)
+
+		require.Eventually(t, func() bool { return s.failures.Load() >= 1 }, 5*time.Second, time.Millisecond)
+		time.Sleep(50 * time.Millisecond) // about ten ticks while the clock stands still
+		require.Equal(t, int32(1), s.failures.Load(), "ticks before the retry time do not step")
+
+		clock.Add(5 * time.Millisecond)
+		require.Eventually(t, func() bool { return s.failures.Load() == 2 }, 5*time.Second, time.Millisecond, "the first tick after the retry time steps")
+	})
+
+	t.Run("a successful step clears the backoff", func(t *testing.T) {
+		inner, want := linkedChain(t, 7, 12)
+		s := &failingStore{fakeStore: inner}
+		s.fail.Store(true)
+		latest := &latestFn{n: 12}
+		ix := NewIndexer(s, latest.get, Options{PageSize: 2, SweepInterval: 5 * time.Second}, testLogger(t))
+		clock := newTestClock()
+		ix.now = clock.Now
+		startRun(t, ix)
+
+		ix.Nudge()
+		retryAfter(t, ix, clock, s.failures.Load, 1, 5*time.Second)
+		retryAfter(t, ix, clock, s.failures.Load, 2, 10*time.Second)
+		requireFailures(t, ix, s.failures.Load, 3, "the third attempt failed")
+
+		s.fail.Store(false)
+		clock.Add(20 * time.Second)
+		ix.Nudge()
+		require.Eventually(t, counterThrough(inner, 12), 5*time.Second, time.Millisecond)
+		requireCounter(t, inner, 12, hash(12), want)
+
+		// No backoff after a success: a nudge steps at once.
+		want += appendLinked(t, inner, 13, 14)
+		latest.set(14)
+		ix.Nudge()
+		require.Eventually(t, counterThrough(inner, 14), 5*time.Second, time.Millisecond, "a nudge after a success steps without waiting")
+		requireCounter(t, inner, 14, hash(14), want)
+
+		// The next failure waits the sweep interval again, not 40 s.
+		s.fail.Store(true)
+		ix.Nudge()
+		retryAfter(t, ix, clock, s.failures.Load, 4, 5*time.Second)
+	})
+}
+
+func TestRun_PageLimitHalvesOnFailureAndDoublesOnSuccess(t *testing.T) {
+	inner, want := linkedChain(t, 7, 60)
+	s := &countFailingStore{fakeStore: inner}
+	s.fail.Store(true)
+	ix := NewIndexer(s, (&latestFn{n: 60}).get, Options{PageSize: 8, SweepInterval: 5 * time.Second}, testLogger(t))
+	clock := newTestClock()
+	ix.now = clock.Now
+	startRun(t, ix)
+
+	ix.Nudge()
+	for i, wait := range []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second} {
+		retryAfter(t, ix, clock, s.failures.Load, int32(i+1), wait)
+	}
+	requireFailures(t, ix, s.failures.Load, 5, "the fifth attempt failed")
+	inner.mu.Lock()
+	require.Equal(t, []int{8, 4, 2, 1, 1}, inner.linkLimits, "each failed step halves the next page, down to one block")
+	inner.mu.Unlock()
+
+	s.fail.Store(false)
+	clock.Add(time.Minute)
+	ix.Nudge()
+	require.Eventually(t, counterThrough(inner, 60), 5*time.Second, time.Millisecond)
+	requireCounter(t, inner, 60, hash(60), want)
+	inner.mu.Lock()
+	defer inner.mu.Unlock()
+	// 7 | 8-9 | 10-13 | 14-21 | 22-29 | 30-37 | 38-45 | 46-53 | 54-60
+	require.Equal(t, []int{8, 4, 2, 1, 1, 1, 2, 4, 8, 8, 8, 8, 8, 8}, inner.linkLimits,
+		"each successful step doubles the page, up to PageSize")
 }
 
 // blockingStore blocks Get until its context is done.
