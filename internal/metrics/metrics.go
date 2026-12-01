@@ -537,21 +537,21 @@ var (
 	CommitmentCountBlock = promauto.NewGauge(
 		prometheus.GaugeOpts{
 			Name: "aggregator_commitment_count_block",
-			Help: "Last finalized block the shard's commitment count includes (countedThroughBlock).",
+			Help: "Last finalized block the shard's commitment count includes (countedThroughBlock). Set only on the node that advances the count (the HA leader).",
 		},
 	)
 
 	CommitmentCountLagBlocks = promauto.NewGauge(
 		prometheus.GaugeOpts{
 			Name: "aggregator_commitment_count_lag_blocks",
-			Help: "Latest finalized block minus the block the commitment count includes.",
+			Help: "Latest finalized block minus the block the commitment count includes. Set only on the node that advances the count (the HA leader).",
 		},
 	)
 
 	CommitmentCountStalled = promauto.NewGauge(
 		prometheus.GaugeOpts{
 			Name: "aggregator_commitment_count_stalled",
-			Help: "1 while the commitment count is stopped before a finalized block whose certificate does not link, else 0.",
+			Help: "1 while the commitment count is stopped (a block that does not link or cannot be read, or a counter ahead of the latest finalized block), else 0. Set only on the node that advances the count (the HA leader).",
 		},
 	)
 )
