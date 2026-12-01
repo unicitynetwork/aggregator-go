@@ -139,6 +139,11 @@ func (s *CommitmentCountStorage) Advance(ctx context.Context, from *api.BigInt, 
 // FinalizedLinksAfter returns up to limit finalized blocks numbered in
 // (after, through], ascending. A nil after starts from the lowest block.
 // Only the fields the walk needs are read: blocks carry large partition views.
+//
+// A stored certificate that cannot be read (not a hex string) comes back
+// empty, so the walk stalls before that block, naming it, instead of failing
+// every page that reaches it. A block number that cannot be read fails the
+// page: the block cannot be placed.
 func (s *CommitmentCountStorage) FinalizedLinksAfter(ctx context.Context, after, through *api.BigInt, limit int) ([]commitmentcount.BlockLink, error) {
 	index := bson.M{"$lte": bigIntToDecimal128(through)}
 	if after != nil {
@@ -160,7 +165,7 @@ func (s *CommitmentCountStorage) FinalizedLinksAfter(ctx context.Context, after,
 		var doc struct {
 			Index              primitive.Decimal128 `bson:"index"`
 			ProposalID         string               `bson:"proposalId"`
-			UnicityCertificate string               `bson:"unicityCertificate"`
+			UnicityCertificate bson.RawValue        `bson:"unicityCertificate"`
 		}
 		if err := cursor.Decode(&doc); err != nil {
 			return nil, fmt.Errorf("failed to decode block link: %w", err)
@@ -169,11 +174,13 @@ func (s *CommitmentCountStorage) FinalizedLinksAfter(ctx context.Context, after,
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse block link number: %w", err)
 		}
-		uc, err := api.NewHexBytesFromString(doc.UnicityCertificate)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decode certificate of block %s: %w", number, err)
+		var uc []byte
+		if s, ok := doc.UnicityCertificate.StringValueOK(); ok {
+			if b, err := api.NewHexBytesFromString(s); err == nil {
+				uc = b
+			}
 		}
-		links = append(links, commitmentcount.BlockLink{Number: number, ProposalID: doc.ProposalID, UnicityCertificate: []byte(uc)})
+		links = append(links, commitmentcount.BlockLink{Number: number, ProposalID: doc.ProposalID, UnicityCertificate: uc})
 	}
 	if err := cursor.Err(); err != nil {
 		return nil, fmt.Errorf("block link cursor error: %w", err)

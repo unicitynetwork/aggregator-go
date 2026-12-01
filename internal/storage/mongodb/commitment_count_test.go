@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/event"
 	"go.mongodb.org/mongo-driver/mongo/options"
 
@@ -110,6 +111,50 @@ func TestCommitmentCount_FinalizedLinksAfter(t *testing.T) {
 	links, err = s.FinalizedLinksAfter(ctx, nil, ccBig(8), 10)
 	require.NoError(t, err)
 	require.Len(t, links, 2, "through is inclusive and bounds the read")
+}
+
+// A certificate that cannot be read comes back empty, so the walk stalls
+// before that block; only a block whose number cannot be read fails the page.
+func TestCommitmentCount_FinalizedLinksAfterUndecodableCertificate(t *testing.T) {
+	ctx := context.Background()
+	db := setupTestDB(t)
+	s := NewCommitmentCountStorage(db)
+	bs := NewBlockStorage(db)
+
+	for _, n := range []int64{7, 8, 9, 10} {
+		b := createTestBlock(ccBig(n))
+		b.Finalized = true
+		b.ProposalID = fmt.Sprintf("p%d", n)
+		b.UnicityCertificate = api.HexBytes(fmt.Sprintf("uc%d", n))
+		require.NoError(t, bs.Store(ctx, b))
+	}
+	blocks := db.Collection(blockCollection)
+	setCert := func(n int64, v any) {
+		t.Helper()
+		res, err := blocks.UpdateOne(ctx, bson.M{"index": bigIntToDecimal128(ccBig(n))}, bson.M{"$set": bson.M{"unicityCertificate": v}})
+		require.NoError(t, err)
+		require.Equal(t, int64(1), res.MatchedCount)
+	}
+	setCert(8, "zz not hex")
+	setCert(9, int32(42)) // not a string at all
+
+	links, err := s.FinalizedLinksAfter(ctx, nil, ccBig(10), 10)
+	require.NoError(t, err, "an unreadable certificate does not fail the page")
+	require.Len(t, links, 4)
+	for i, n := range []int64{7, 8, 9, 10} {
+		require.Equal(t, fmt.Sprint(n), links[i].Number.String())
+		require.Equal(t, fmt.Sprintf("p%d", n), links[i].ProposalID)
+	}
+	require.Equal(t, []byte("uc7"), links[0].UnicityCertificate)
+	require.Empty(t, links[1].UnicityCertificate, "block 8's certificate is not hex")
+	require.Empty(t, links[2].UnicityCertificate, "block 9's certificate is not a string")
+	require.Equal(t, []byte("uc10"), links[3].UnicityCertificate)
+
+	// An index that is not a Decimal128 cannot be placed: the page fails.
+	_, err = blocks.InsertOne(ctx, bson.M{"index": int64(11), "finalized": true, "proposalId": "p11", "unicityCertificate": "00"})
+	require.NoError(t, err)
+	_, err = s.FinalizedLinksAfter(ctx, ccBig(10), ccBig(12), 10)
+	require.ErrorContains(t, err, "failed to decode block link")
 }
 
 func TestCommitmentCount_CountRecordsByBlockProposal(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"strings"
 	"sync"
@@ -16,6 +17,8 @@ import (
 	"github.com/stretchr/testify/require"
 	tcmongodb "github.com/testcontainers/testcontainers-go/modules/mongodb"
 	"github.com/unicitynetwork/bft-go-base/types"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 
@@ -456,6 +459,54 @@ func TestMongoChain_StallThenNothingPast(t *testing.T) {
 	c.run(ix)
 	require.Equal(t, ctr, c.counter(), "nothing past the stall is counted")
 	require.Equal(t, int64(10), ix.Status().StalledBefore.Int64())
+}
+
+func TestMongoChain_UndecodableCertificateStalls(t *testing.T) {
+	client := setupTestClient(t)
+	c := newChain(t, client, "undecodable")
+	c.block(7, nil, genesisHash, 1)
+	c.block(8, genesisHash, certHash(8), 2)
+	c.block(9, certHash(8), certHash(9), 1)
+	c.block(10, certHash(9), certHash(10), 3)
+	c.block(11, certHash(10), certHash(11), 2)
+	// Block 10's stored certificate is not hex.
+	ten, err := primitive.ParseDecimal128("10")
+	require.NoError(t, err)
+	res, err := c.db.Collection("blocks").UpdateOne(c.ctx, bson.M{"index": ten}, bson.M{"$set": bson.M{"unicityCertificate": "not hex"}})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), res.MatchedCount)
+
+	var logs syncBuffer
+	ix := commitmentcount.NewIndexer(c.counts, c.blocks.GetLatestNumber, commitmentcount.Options{PageSize: 10_000},
+		&logger.Logger{Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	c.run(ix)
+
+	ctr := c.counter()
+	require.Equal(t, int64(9), ctr.CountedThroughBlock.Int64(), "the walk counts through the block before")
+	require.Equal(t, uint64(4), ctr.Count)
+	require.Equal(t, certHash(9), ctr.RootHash)
+	require.NotNil(t, ix.Status().StalledBefore)
+	require.Equal(t, int64(10), ix.Status().StalledBefore.Int64(), "and stalls before the block with the unreadable certificate")
+	require.Contains(t, logs.String(), "block=10")
+	require.Contains(t, logs.String(), "the block has no readable unicity certificate")
+}
+
+// syncBuffer is a bytes.Buffer safe for concurrent writes and reads.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func TestMongoChain_BackfillTiming(t *testing.T) {

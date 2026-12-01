@@ -12,6 +12,10 @@ import (
 // walk links blocks by: block N follows block P when N's PreviousHash equals
 // P's Hash. The block document's own hash fields are unsigned and never used.
 func inputRecordHashes(uc []byte) (prev, hash []byte, err error) {
+	if len(uc) == 0 {
+		// Storage returns a certificate it cannot read as empty.
+		return nil, nil, errors.New("the block has no readable unicity certificate")
+	}
 	var cert types.UnicityCertificate
 	if err := types.Cbor.Unmarshal(uc, &cert); err != nil {
 		return nil, nil, fmt.Errorf("decoding unicity certificate: %w", err)
