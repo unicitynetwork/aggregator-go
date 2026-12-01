@@ -3,6 +3,7 @@ package commitmentcount
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"math/big"
 	"sort"
@@ -30,11 +31,13 @@ type fakeStore struct {
 	records map[BlockProposal]uint64
 	counter *Counter
 
-	calls       int
-	linkLimits  []int
-	linkThrough []*api.BigInt
-	countAfter  []*api.BigInt
-	advances    [][2]*api.BigInt // successful (from, to)
+	calls        int
+	linkLimits   []int
+	linkThrough  []*api.BigInt
+	countAfter   []*api.BigInt
+	countThrough []*api.BigInt
+	countErr     error            // when set, CountRecordsByBlockProposal fails with it
+	advances     [][2]*api.BigInt // successful (from, to)
 
 	// beforeAdvance, when set, runs once (without the lock) before Advance
 	// compares: it lets a test move the counter as a competing indexer would.
@@ -140,6 +143,10 @@ func (s *fakeStore) CountRecordsByBlockProposal(_ context.Context, after, throug
 	defer s.mu.Unlock()
 	s.calls++
 	s.countAfter = append(s.countAfter, after)
+	s.countThrough = append(s.countThrough, through)
+	if s.countErr != nil {
+		return nil, s.countErr
+	}
 	out := map[BlockProposal]uint64{}
 	for k, n := range s.records {
 		b, ok := new(big.Int).SetString(k.Block, 10)
@@ -341,6 +348,35 @@ func TestStep_StallsOnLinkMismatch(t *testing.T) {
 	require.Equal(t, []int{100, 1}, s.linkLimits, "a stalled walk reads one block per step")
 	requireCounter(t, s, 8, h1, 3)
 	requireBig(t, 11, ix.Status().StalledBefore, "still stalled")
+}
+
+func TestStep_CountsOnlyTheLinkedPrefix(t *testing.T) {
+	ctx := context.Background()
+	s := newFakeStore(link(t, 7, nil, h0), link(t, 8, h0, h1), link(t, 11, h2, h3))
+	ix := newTestIndexer(t, s, &latestFn{n: 11}, 100)
+
+	_, err := ix.Step(ctx)
+	require.NoError(t, err)
+	require.Len(t, s.countThrough, 1)
+	requireBig(t, 8, s.countThrough[0], "records counted through the last block that links")
+
+	_, err = ix.Step(ctx)
+	require.NoError(t, err)
+	requireBig(t, 11, ix.Status().StalledBefore, "still stalled")
+	require.Len(t, s.countThrough, 1, "a stalled step whose only block does not link reads no records")
+}
+
+func TestStep_StallIsRecordedWhenCountingFails(t *testing.T) {
+	ctx := context.Background()
+	s := newFakeStore(link(t, 7, nil, h0), link(t, 8, h0, h1), link(t, 11, h2, h3))
+	s.countErr = errors.New("count timed out")
+	ix := newTestIndexer(t, s, &latestFn{n: 11}, 100)
+
+	n, err := ix.Step(ctx)
+	require.Error(t, err)
+	require.Equal(t, 0, n)
+	require.Nil(t, s.current(), "a step whose count fails writes nothing")
+	requireBig(t, 11, ix.Status().StalledBefore, "the block that does not link is recorded before records are read")
 }
 
 func TestStep_StallClearsWhenLinkResolves(t *testing.T) {

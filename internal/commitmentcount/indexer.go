@@ -331,16 +331,9 @@ func (ix *Indexer) Step(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 
-	countAfter := after
-	if genesis {
-		countAfter = api.NewBigInt(new(big.Int).Sub(links[0].Number.Int, big.NewInt(1)))
-	}
-	counts, err := ix.store.CountRecordsByBlockProposal(ctx, countAfter, links[len(links)-1].Number)
-	if err != nil {
-		return 0, fmt.Errorf("counting records: %w", err)
-	}
-
-	var through *api.BigInt
+	// The links are checked before any record is read: records are counted
+	// only through the last block that links, and a step whose first block
+	// does not link reads none. The stall is recorded even if counting fails.
 	n, stalled := 0, false
 	for i, l := range links {
 		certPrev, hash, reason := follows(l, genesis && i == 0, prevHash)
@@ -351,12 +344,25 @@ func (ix *Indexer) Step(ctx context.Context) (int, error) {
 			stalled = true
 			break
 		}
-		count += counts[BlockProposal{Block: l.Number.String(), ProposalID: l.ProposalID}]
-		prevHash, through = hash, l.Number
+		prevHash = hash
 		n++
 	}
 	if n == 0 {
 		return 0, nil
+	}
+	linked := links[:n]
+	through := linked[n-1].Number
+
+	countAfter := after
+	if genesis {
+		countAfter = api.NewBigInt(new(big.Int).Sub(linked[0].Number.Int, big.NewInt(1)))
+	}
+	counts, err := ix.store.CountRecordsByBlockProposal(ctx, countAfter, through)
+	if err != nil {
+		return 0, fmt.Errorf("counting records: %w", err)
+	}
+	for _, l := range linked {
+		count += counts[BlockProposal{Block: l.Number.String(), ProposalID: l.ProposalID}]
 	}
 
 	next := Counter{CountedThroughBlock: through, RootHash: prevHash, Count: count}
