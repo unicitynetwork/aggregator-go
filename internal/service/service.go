@@ -83,7 +83,8 @@ type AggregatorService struct {
 
 	// commitmentCounts is optional; set once before serving.
 	commitmentCounts CommitmentCountReader
-	// lastCountWarnNanos is the unix time of the last counter-read warning.
+	// lastCountWarnNanos is the unix time of the last warning that
+	// get_block_height omitted the commitment count.
 	lastCountWarnNanos atomic.Int64
 }
 
@@ -92,7 +93,8 @@ type CommitmentCountReader interface {
 	Get(ctx context.Context) (*commitmentcount.Counter, error)
 }
 
-// commitmentCountWarnInterval bounds how often a failing counter read is logged.
+// commitmentCountWarnInterval bounds how often get_block_height logs that it
+// omitted the commitment count.
 const commitmentCountWarnInterval = time.Minute
 
 // SetCommitmentCountReader makes get_block_height report the commitment count.
@@ -558,41 +560,60 @@ func (as *AggregatorService) GetNoDeletionProof(ctx context.Context) (*api.GetNo
 
 // GetBlockHeight retrieves the current block height
 func (as *AggregatorService) GetBlockHeight(ctx context.Context) (*api.GetBlockHeightResponse, error) {
+	// The counter is read before the height. The height only grows and the
+	// counter only advances to finalized blocks, so countedThroughBlock never
+	// passes blockNumber in one answer unless the counter is from another chain.
+	var (
+		counter    *commitmentcount.Counter
+		counterErr error
+	)
+	if as.commitmentCounts != nil {
+		counter, counterErr = as.commitmentCounts.Get(ctx)
+	}
+
 	latestBlockNumber, err := as.storage.BlockStorage().GetLatestNumber(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get latest block number: %w", err)
 	}
 
 	resp := &api.GetBlockHeightResponse{BlockNumber: latestBlockNumber}
-	if as.commitmentCounts == nil {
-		return resp, nil
-	}
-	counter, err := as.commitmentCounts.Get(ctx)
-	if err != nil {
+	if counterErr != nil {
 		// The height is the contract; the count is an extra and never fails it.
-		as.warnCountReadFailed(ctx, err)
+		as.warnCommitmentsOmitted(ctx, "Failed to read commitment count; get_block_height omits it", "error", counterErr.Error())
 		return resp, nil
 	}
 	// A counter that names no block is not a count to report.
-	if counter != nil && counter.CountedThroughBlock != nil {
-		resp.Commitments = &api.CommitmentCount{
-			Count:               api.NewBigIntFromUint64(counter.Count),
-			CountedThroughBlock: counter.CountedThroughBlock,
+	if counter == nil || counter.CountedThroughBlock == nil {
+		return resp, nil
+	}
+	if latestBlockNumber == nil || latestBlockNumber.Int == nil || counter.CountedThroughBlock.Cmp(latestBlockNumber.Int) > 0 {
+		// Left by a chain reset that kept commitment_count: not this chain's count.
+		height := "none"
+		if latestBlockNumber != nil && latestBlockNumber.Int != nil {
+			height = latestBlockNumber.String()
 		}
+		as.warnCommitmentsOmitted(ctx, "Commitment counter is ahead of the latest finalized block; get_block_height omits it",
+			"countedThroughBlock", counter.CountedThroughBlock.String(), "blockNumber", height)
+		return resp, nil
+	}
+	resp.Commitments = &api.CommitmentCount{
+		Count:               api.NewBigIntFromUint64(counter.Count),
+		CountedThroughBlock: counter.CountedThroughBlock,
 	}
 	return resp, nil
 }
 
-// warnCountReadFailed logs at most once per commitmentCountWarnInterval, across
-// concurrent requests.
-func (as *AggregatorService) warnCountReadFailed(ctx context.Context, err error) {
+// warnCommitmentsOmitted logs why get_block_height left out the commitment
+// count, at most once per commitmentCountWarnInterval across concurrent
+// requests.
+func (as *AggregatorService) warnCommitmentsOmitted(ctx context.Context, msg string, attrs ...any) {
 	now := time.Now().UnixNano()
 	last := as.lastCountWarnNanos.Load()
 	if last != 0 && now-last < int64(commitmentCountWarnInterval) {
 		return
 	}
 	if as.lastCountWarnNanos.CompareAndSwap(last, now) && as.logger != nil {
-		as.logger.WarnContext(ctx, "Failed to read commitment count; get_block_height omits it", "error", err.Error())
+		as.logger.WarnContext(ctx, msg, attrs...)
 	}
 }
 

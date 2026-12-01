@@ -466,7 +466,7 @@ Retrieve the current blockchain height.
 }
 ```
 
-`blockNumber` is the latest finalized block. `commitments.count` is the number of distinct certified states (leaves) on this shard since genesis, as reported by the aggregator (no signature covers it), and `countedThroughBlock` is the last block it includes; it trails `blockNumber` by a block or so and stops advancing if the counter stalls. `commitments` is absent when the shard has no counter yet or counting is not enabled.
+`blockNumber` is the latest finalized block. `commitments.count` is the number of distinct certified states (leaves) on this shard since genesis, as reported by the aggregator (no signature covers it), and `countedThroughBlock` is the last block it includes; it trails `blockNumber` by a block or so and stops advancing if the counter stalls. `commitments` is absent when the shard has no counter yet, when counting is not enabled, and when the counter is ahead of `blockNumber` (left over from another chain, see `commitment_count` under [Database Collections](#database-collections)), so `countedThroughBlock` never exceeds `blockNumber`.
 
 #### `get_block`
 Retrieve detailed information about a specific block.
@@ -709,6 +709,7 @@ The service creates and manages the following MongoDB collections:
 - **`smt_nodes`** - Sparse Merkle Tree leaf nodes
 - **`trust_bases`** - Root trust base documents (BFT network trust base)
 - **`leadership`** - High availability leader election state
+- **`commitment_count`** - The shard's count of certified leaves since genesis, one document with `_id: "since_genesis"`, advanced by the HA leader and read by `get_block_height`. Deleting that document makes the leader rebuild the count from genesis without a restart; `get_block_height` omits `commitments` until the rebuilt counter exists. A chain reset must drop it together with the chain collections. A counter left from the old chain never links to the new one: the count stalls (`aggregator_commitment_count_stalled` is 1) until the document is deleted, and `get_block_height` omits it while it is ahead of `blockNumber`, then reports it stuck at the old chain's block.
 
 All collections include proper indexes for efficient querying.
 

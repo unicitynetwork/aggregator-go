@@ -11,10 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"github.com/unicitynetwork/bft-go-base/types"
 
 	"github.com/unicitynetwork/aggregator-go/internal/logger"
+	"github.com/unicitynetwork/aggregator-go/internal/metrics"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
@@ -421,6 +423,120 @@ func TestStep_EmptyProposalIDStalls(t *testing.T) {
 	require.Equal(t, 2, n)
 	requireCounter(t, s, 8, h1, 2)
 	requireBig(t, 9, ix.Status().StalledBefore, "stalled before")
+}
+
+// A chain reset that dropped the chain collections but kept the counter
+// leaves it ahead of the new head. The walk stalls there, loudly, and moves
+// only when the counter is deleted or the chain passes it.
+func TestStep_CounterAheadOfLatestStalls(t *testing.T) {
+	ctx := context.Background()
+	s, want := linkedChain(t, 7, 9)
+	s.counter = &Counter{CountedThroughBlock: bi(20), RootHash: h0, Count: 50} // the old chain's
+	h := &recordingHandler{}
+	latest := &latestFn{n: 9}
+	ix := NewIndexer(s, latest.get, Options{PageSize: 100}, &logger.Logger{Logger: slog.New(h)})
+	clock := newTestClock()
+	ix.now = clock.Now
+
+	n, err := ix.Step(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 0, n)
+	requireCounter(t, s, 20, h0, 50)
+	require.Empty(t, s.linkLimits, "no block is read past a counter ahead of the head")
+	requireBig(t, 21, ix.Status().StalledBefore, "stalled before the block after the counter")
+	ix.setGauges()
+	require.Equal(t, float64(1), testutil.ToFloat64(metrics.CommitmentCountStalled), "stalled gauge")
+	warns := h.atLevel(slog.LevelWarn)
+	require.Len(t, warns, 1)
+	require.Equal(t, "21", attr(warns[0], "block"))
+	reason := attr(warns[0], "reason")
+	require.Contains(t, reason, "counter is ahead of the latest finalized block")
+	require.Contains(t, reason, "20", "the reason names the counter's block")
+	require.Contains(t, reason, "9", "the reason names the latest finalized block")
+
+	clock.Add(time.Minute)
+	n, err = ix.Step(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 0, n)
+	errs := h.atLevel(slog.LevelError)
+	require.Len(t, errs, 1, "an error once the stall has lasted a minute")
+	require.Contains(t, attr(errs[0], "reason"), "counter is ahead of the latest finalized block")
+	requireCounter(t, s, 20, h0, 50)
+
+	// The new chain passes the old height: the link check decides, and block
+	// 21 does not follow the old chain's block 20.
+	want += appendLinked(t, s, 10, 21)
+	latest.set(21)
+	n, err = ix.Step(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 0, n)
+	requireCounter(t, s, 20, h0, 50)
+	requireBig(t, 21, ix.Status().StalledBefore, "still stalled")
+	require.Equal(t, []int{1}, s.linkLimits, "the link check read block 21")
+
+	// Deleting the counter rebuilds it from genesis.
+	s.mu.Lock()
+	s.counter = nil
+	s.mu.Unlock()
+	for {
+		n, err := ix.Step(ctx)
+		require.NoError(t, err)
+		if n == 0 {
+			break
+		}
+	}
+	requireCounter(t, s, 21, hash(21), want)
+	require.Nil(t, ix.Status().StalledBefore)
+}
+
+// The counter is read before the head. The head only grows and the counter
+// only advances to finalized blocks, so a block finalized and counted by
+// another indexer between the two reads must not look like a counter ahead
+// of the head.
+func TestStep_ReadsCounterBeforeLatest(t *testing.T) {
+	ctx := context.Background()
+	s, _ := linkedChain(t, 7, 11)
+	s.counter = &Counter{CountedThroughBlock: bi(10), RootHash: hash(10), Count: 7}
+	h := &recordingHandler{}
+	latest := &latestFn{n: 10}
+	raced := false
+	head := func(ctx context.Context) (*api.BigInt, error) {
+		n, err := latest.get(ctx)
+		if !raced {
+			raced = true
+			// Right after this read, block 11 finalizes and another indexer counts it.
+			latest.set(11)
+			s.mu.Lock()
+			s.counter = &Counter{CountedThroughBlock: bi(11), RootHash: hash(11), Count: 9}
+			s.mu.Unlock()
+		}
+		return n, err
+	}
+	ix := NewIndexer(s, head, Options{PageSize: 100}, &logger.Logger{Logger: slog.New(h)})
+
+	n, err := ix.Step(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 0, n)
+	require.Nil(t, ix.Status().StalledBefore, "a counter read before the head is never ahead of it")
+	require.Empty(t, h.warnings())
+}
+
+func TestStep_CounterWithoutFinalizedBlockStalls(t *testing.T) {
+	ctx := context.Background()
+	s := newFakeStore()
+	s.counter = &Counter{CountedThroughBlock: bi(20), RootHash: h0, Count: 50}
+	h := &recordingHandler{}
+	none := func(context.Context) (*api.BigInt, error) { return nil, nil }
+	ix := NewIndexer(s, none, Options{PageSize: 100}, &logger.Logger{Logger: slog.New(h)})
+
+	n, err := ix.Step(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 0, n)
+	requireCounter(t, s, 20, h0, 50)
+	requireBig(t, 21, ix.Status().StalledBefore, "stalled before the block after the counter")
+	warns := h.atLevel(slog.LevelWarn)
+	require.Len(t, warns, 1)
+	require.Contains(t, attr(warns[0], "reason"), "counter is ahead of the latest finalized block")
 }
 
 func TestStep_NeverPassesLatest(t *testing.T) {

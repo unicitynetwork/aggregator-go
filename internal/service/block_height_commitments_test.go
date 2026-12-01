@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -105,4 +106,112 @@ func TestGetBlockHeight_CounterWithoutBlockOmitsCommitments(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "12", resp.BlockNumber.String())
 	require.Nil(t, resp.Commitments)
+}
+
+// warnRecorder collects the messages and attributes of warnings.
+type warnRecorder struct {
+	mu    sync.Mutex
+	warns []string
+}
+
+func (h *warnRecorder) Enabled(context.Context, slog.Level) bool { return true }
+func (h *warnRecorder) Handle(_ context.Context, r slog.Record) error {
+	if r.Level < slog.LevelWarn {
+		return nil
+	}
+	msg := r.Message
+	r.Attrs(func(a slog.Attr) bool {
+		msg += " " + a.Key + "=" + a.Value.String()
+		return true
+	})
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.warns = append(h.warns, msg)
+	return nil
+}
+func (h *warnRecorder) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *warnRecorder) WithGroup(string) slog.Handler      { return h }
+
+func (h *warnRecorder) all() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.warns...)
+}
+
+// A counter ahead of the height is left over from another chain (a reset
+// that kept commitment_count): its count is not this chain's.
+func TestGetBlockHeight_CounterAheadOfHeightOmitsCommitments(t *testing.T) {
+	svc := newHeightService(t, 12)
+	h := &warnRecorder{}
+	svc.logger = &logger.Logger{Logger: slog.New(h)}
+	reader := &stubCountReader{counter: &commitmentcount.Counter{
+		CountedThroughBlock: api.NewBigIntFromUint64(13),
+		RootHash:            []byte{1},
+		Count:               5,
+	}}
+	svc.SetCommitmentCountReader(reader)
+
+	for i := 0; i < 2; i++ {
+		resp, err := svc.GetBlockHeight(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, "12", resp.BlockNumber.String())
+		require.Nil(t, resp.Commitments)
+	}
+	warns := h.all()
+	require.Len(t, warns, 1, "warned once, rate limited")
+	require.Contains(t, warns[0], "ahead")
+	require.Contains(t, warns[0], "countedThroughBlock=13")
+	require.Contains(t, warns[0], "blockNumber=12")
+
+	// A counter at the height is reported.
+	reader.counter.CountedThroughBlock = api.NewBigIntFromUint64(12)
+	resp, err := svc.GetBlockHeight(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, resp.Commitments)
+	require.Equal(t, "12", resp.Commitments.CountedThroughBlock.String())
+}
+
+// orderedHeightStorage logs each height read into a shared call log.
+type orderedHeightStorage struct {
+	*testBlockStorage
+	latest *api.BigInt
+	log    *[]string
+}
+
+func (s *orderedHeightStorage) GetLatestNumber(context.Context) (*api.BigInt, error) {
+	*s.log = append(*s.log, "height")
+	return s.latest, nil
+}
+
+// orderedCountReader logs each counter read into the same call log.
+type orderedCountReader struct {
+	counter *commitmentcount.Counter
+	log     *[]string
+}
+
+func (r *orderedCountReader) Get(context.Context) (*commitmentcount.Counter, error) {
+	*r.log = append(*r.log, "counter")
+	return r.counter, nil
+}
+
+// The counter is read before the height: the height only grows and the
+// counter only advances to finalized blocks, so countedThroughBlock never
+// passes blockNumber in one answer unless the counter is from another chain.
+func TestGetBlockHeight_ReadsCounterBeforeHeight(t *testing.T) {
+	var calls []string
+	svc := newHeightService(t, 12)
+	svc.storage = &testStorage{blockStorage: &orderedHeightStorage{
+		testBlockStorage: &testBlockStorage{},
+		latest:           api.NewBigIntFromUint64(12),
+		log:              &calls,
+	}}
+	svc.SetCommitmentCountReader(&orderedCountReader{
+		counter: &commitmentcount.Counter{CountedThroughBlock: api.NewBigIntFromUint64(12), Count: 5},
+		log:     &calls,
+	})
+
+	resp, err := svc.GetBlockHeight(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, resp.Commitments)
+	require.Equal(t, []string{"counter", "height"}, calls)
 }

@@ -250,7 +250,8 @@ func (ix *Indexer) setGauges() {
 		if st.LatestFinalized != nil {
 			lag := new(big.Int).Sub(st.LatestFinalized.Int, st.CountedThroughBlock.Int)
 			if lag.Sign() < 0 {
-				// Another indexer moved the counter past the head this one read.
+				// The counter is ahead of the head: the walk is stalled
+				// (stallAhead), and the stalled gauge reports it.
 				lag.SetInt64(0)
 			}
 			metrics.CommitmentCountLagBlocks.Set(bigFloat(lag))
@@ -275,38 +276,49 @@ func bigFloat(b *big.Int) float64 {
 // so a step that loses to another indexer counts nothing; the next step
 // re-reads. A block that does not link stalls the walk before it: the blocks
 // before it are still written, and while stalled each step reads a single
-// block.
+// block. A counter ahead of the latest finalized block stalls the walk too.
 func (ix *Indexer) Step(ctx context.Context) (int, error) {
 	if ix.opts.Active != nil && !ix.opts.Active(ctx) {
 		return 0, nil
+	}
+	// The counter is read before the latest finalized block. That block only
+	// grows and the counter only advances to finalized blocks, so a counter
+	// read first is never ahead of it, even when another indexer finalizes
+	// and counts blocks between the two reads.
+	c, err := ix.store.Get(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("reading commitment counter: %w", err)
 	}
 	latest, err := ix.latest(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("reading latest finalized block: %w", err)
 	}
-	if latest == nil || latest.Int == nil {
-		return 0, nil
-	}
+	hasLatest := latest != nil && latest.Int != nil
 	ix.mu.Lock()
-	ix.status.LatestFinalized = cloneBig(latest)
+	if hasLatest {
+		ix.status.LatestFinalized = cloneBig(latest)
+	}
+	if c != nil {
+		ix.status.CountedThroughBlock = cloneBig(c.CountedThroughBlock)
+	}
 	ix.mu.Unlock()
 
-	c, err := ix.store.Get(ctx)
-	if err != nil {
-		return 0, fmt.Errorf("reading commitment counter: %w", err)
-	}
 	genesis := c == nil
 	var (
 		after    *api.BigInt
 		prevHash []byte
 		count    uint64
 	)
-	if !genesis {
+	switch {
+	case genesis && !hasLatest:
+		return 0, nil
+	case !genesis:
 		after, prevHash, count = c.CountedThroughBlock, c.RootHash, c.Count
-		ix.mu.Lock()
-		ix.status.CountedThroughBlock = cloneBig(after)
-		ix.mu.Unlock()
-		if after.Cmp(latest.Int) >= 0 {
+		if !hasLatest || after.Cmp(latest.Int) > 0 {
+			ix.stallAhead(ctx, c, latest)
+			return 0, nil
+		}
+		if after.Cmp(latest.Int) == 0 {
 			return 0, nil
 		}
 	}
@@ -333,7 +345,9 @@ func (ix *Indexer) Step(ctx context.Context) (int, error) {
 	for i, l := range links {
 		certPrev, hash, reason := follows(l, genesis && i == 0, prevHash)
 		if reason != "" {
-			ix.stall(ctx, l.Number, reason, certPrev, prevHash)
+			ix.stall(ctx, l.Number, reason,
+				"certificatePreviousHash", hex.EncodeToString(certPrev),
+				"countedBlockHash", hex.EncodeToString(prevHash))
 			stalled = true
 			break
 		}
@@ -410,11 +424,30 @@ func (ix *Indexer) nextPageLimit() int {
 	return ix.pageLimit
 }
 
+// stallAhead stalls the walk on a counter ahead of the latest finalized
+// block (nil when there is none). In a consistent database that cannot
+// happen: the counter is read first and only ever advances to finalized
+// blocks, and the latest finalized block only grows. It is left by a chain
+// reset that kept the counter: the walk stays stopped before the block after
+// the counter until the counter is deleted, which rebuilds it from genesis,
+// or the chain passes it and the link check decides.
+func (ix *Indexer) stallAhead(ctx context.Context, c *Counter, latest *api.BigInt) {
+	head := "none"
+	if latest != nil && latest.Int != nil {
+		head = latest.String()
+	}
+	reason := fmt.Sprintf("counter is ahead of the latest finalized block: it counts through block %s, the latest finalized block is %s",
+		c.CountedThroughBlock, head)
+	next := api.NewBigInt(new(big.Int).Add(c.CountedThroughBlock.Int, big.NewInt(1)))
+	ix.stall(ctx, next, reason,
+		"countedThroughBlock", c.CountedThroughBlock.String(),
+		"latestFinalizedBlock", head)
+}
+
 // stall marks the walk stopped before block `before` and logs why: a warning
 // when it first stops there, then, while the stall persists, an error at most
-// once a minute. certPrev is that block's certificate previous hash and
-// counted the last counted block's certificate hash (nil before genesis).
-func (ix *Indexer) stall(ctx context.Context, before *api.BigInt, reason string, certPrev, counted []byte) {
+// once a minute. attrs say what the walk found there.
+func (ix *Indexer) stall(ctx context.Context, before *api.BigInt, reason string, attrs ...any) {
 	now := ix.now()
 	ix.mu.Lock()
 	if ix.status.StalledBefore == nil || ix.status.StalledBefore.Cmp(before.Int) != 0 {
@@ -431,17 +464,12 @@ func (ix *Indexer) stall(ctx context.Context, before *api.BigInt, reason string,
 	if !logIt {
 		return
 	}
-	attrs := []any{
-		"block", before.String(),
-		"reason", reason,
-		"certificatePreviousHash", hex.EncodeToString(certPrev),
-		"countedBlockHash", hex.EncodeToString(counted),
-	}
+	attrs = append([]any{"block", before.String(), "reason", reason}, attrs...)
 	if first {
-		ix.log.WarnContext(ctx, "Commitment count stalled before a finalized block that does not link", attrs...)
+		ix.log.WarnContext(ctx, "Commitment count stalled before a block", attrs...)
 		return
 	}
-	ix.log.ErrorContext(ctx, "Commitment count has been stalled for over a minute before a finalized block that does not link",
+	ix.log.ErrorContext(ctx, "Commitment count has been stalled before a block for over a minute",
 		append(attrs, "stalledFor", stalledFor.Round(time.Second).String())...)
 }
 
