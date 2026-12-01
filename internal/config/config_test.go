@@ -329,6 +329,28 @@ func TestCollectMiniBatchSizeEnv(t *testing.T) {
 	}
 }
 
+func TestCommitmentCountEnabledEnv(t *testing.T) {
+	t.Setenv("BFT_ENABLED", "false")
+	t.Setenv("DISABLE_HIGH_AVAILABILITY", "true")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if !cfg.CommitmentCount.Enabled {
+		t.Fatal("CommitmentCount.Enabled = false, want default true")
+	}
+
+	t.Setenv("COMMITMENT_COUNT_ENABLED", "false")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if cfg.CommitmentCount.Enabled {
+		t.Fatal("CommitmentCount.Enabled = true, want env override false")
+	}
+}
+
 func TestBlockSyncIntervalEnv(t *testing.T) {
 	t.Setenv("BFT_ENABLED", "false")
 	t.Setenv("BLOCK_SYNC_INTERVAL", "250ms")
