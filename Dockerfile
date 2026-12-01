@@ -22,16 +22,18 @@ RUN apk add --no-cache \
     zlib-dev \
     zstd-dev
 
-WORKDIR /tmp/rocksdb-src
-
-RUN curl -fsSL "https://github.com/facebook/rocksdb/archive/refs/tags/v${ROCKSDB_VERSION}.tar.gz" -o /tmp/rocksdb.tar.gz && \
+# One RUN, so the downloaded source and the build's object files never land in
+# a layer: the stage adds only /opt/rocksdb, which keeps the build cache small.
+RUN mkdir -p /tmp/rocksdb-src && \
+    curl -fsSL "https://github.com/facebook/rocksdb/archive/refs/tags/v${ROCKSDB_VERSION}.tar.gz" -o /tmp/rocksdb.tar.gz && \
     echo "${ROCKSDB_SHA256}  /tmp/rocksdb.tar.gz" | sha256sum -c - && \
-    tar -xzf /tmp/rocksdb.tar.gz --strip-components=1 -C /tmp/rocksdb-src
-
-RUN PORTABLE="${ROCKSDB_PORTABLE}" USE_RTTI=1 DEBUG_LEVEL=0 DISABLE_WARNING_AS_ERROR=1 EXTRA_CXXFLAGS="-include cstdint" make -j"${ROCKSDB_BUILD_JOBS}" static_lib && \
+    tar -xzf /tmp/rocksdb.tar.gz --strip-components=1 -C /tmp/rocksdb-src && \
+    cd /tmp/rocksdb-src && \
+    PORTABLE="${ROCKSDB_PORTABLE}" USE_RTTI=1 DEBUG_LEVEL=0 DISABLE_WARNING_AS_ERROR=1 EXTRA_CXXFLAGS="-include cstdint" make -j"${ROCKSDB_BUILD_JOBS}" static_lib && \
     mkdir -p /opt/rocksdb/include /opt/rocksdb/lib && \
     cp -R include/rocksdb /opt/rocksdb/include/ && \
-    cp librocksdb.a /opt/rocksdb/lib/
+    cp librocksdb.a /opt/rocksdb/lib/ && \
+    cd / && rm -rf /tmp/rocksdb-src /tmp/rocksdb.tar.gz
 
 # Build stage
 FROM ${GO_IMAGE} AS builder
