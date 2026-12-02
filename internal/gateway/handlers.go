@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/unicitynetwork/aggregator-go/internal/longpoll"
 	"github.com/unicitynetwork/aggregator-go/internal/metrics"
@@ -113,17 +114,23 @@ func (s *Server) handleGetInclusionProofV2(ctx context.Context, params json.RawM
 		return response, nil // byte-identical to the result without status support
 	}
 	status := hint
-	if proofIsIncluded(response) {
+	included := proofIsIncluded(response)
+	if included {
 		status = api.ProofStatusIncluded
 	}
 	metrics.ProofStatusServedTotal.WithLabelValues("get_inclusion_proof.v2", string(status)).Inc()
-	return &api.IncludedProofStatusResponse{Proof: response, Status: status}, nil
+	out := &api.IncludedProofStatusResponse{Proof: response, Status: status}
+	if included {
+		out.RecordBlockNumber = s.recordBlockNumber(ctx, req.StateID)
+	}
+	return out, nil
 }
 
 // v2Read is one read attempt of a waited get_inclusion_proof.v2.
 type v2Read struct {
-	resp   *api.GetInclusionProofResponseV2
-	status api.ProofStatus
+	resp     *api.GetInclusionProofResponseV2
+	status   api.ProofStatus
+	included bool
 }
 
 // serveV2Waited serves a v2 request which carried a valid waitMs: {proof, [status], waitedMs}.
@@ -148,7 +155,7 @@ func (s *Server) serveV2Waited(ctx context.Context, req *api.GetInclusionProofRe
 		if included {
 			status = api.ProofStatusIncluded
 		}
-		return longpoll.Result{Pending: !included && hint == api.ProofStatusPending, Value: v2Read{resp: response, status: status}}
+		return longpoll.Result{Pending: !included && hint == api.ProofStatusPending, Value: v2Read{resp: response, status: status, included: included}}
 	}
 	res, waitedMs := s.longPoll.Run(ctx, "get_inclusion_proof.v2", req.WaitMs.Value, eval)
 	if res.Err != nil {
@@ -161,12 +168,45 @@ func (s *Server) serveV2Waited(ctx context.Context, req *api.GetInclusionProofRe
 		out.Status = &st
 		metrics.ProofStatusServedTotal.WithLabelValues("get_inclusion_proof.v2", string(st)).Inc()
 	}
+	if read.included {
+		out.RecordBlockNumber = s.recordBlockNumber(ctx, req.StateID)
+	}
 	return out, nil
 }
 
 // ProofStatusProvider is implemented by services which keep proof status hints.
 type ProofStatusProvider interface {
 	ProofStatusHint(stateID api.StateID) api.ProofStatus
+}
+
+// recordBlockLookupTimeout bounds the record block lookup. The proof paths that are served
+// from memory do not touch the database otherwise, so a slow one must not hold their answer.
+var recordBlockLookupTimeout = time.Second
+
+// RecordBlockProvider is implemented by services which can name the block whose records
+// include a state. A nil block with a nil error means the service has no finalized record of it.
+type RecordBlockProvider interface {
+	RecordBlockNumber(ctx context.Context, stateID api.StateID) (*api.BigInt, error)
+}
+
+// recordBlockNumber names the record block of an included state for the object results. It is
+// a hint beside a valid proof, so a service that cannot name the block, a failed or timed-out
+// lookup and a state without a finalized record all leave it out rather than fail the request.
+// Called once per answer, after the proof read, never for the bare string result.
+func (s *Server) recordBlockNumber(ctx context.Context, stateID api.StateID) *api.BigInt {
+	p, ok := s.service.(RecordBlockProvider)
+	if !ok {
+		return nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, recordBlockLookupTimeout)
+	defer cancel()
+	block, err := p.RecordBlockNumber(lookupCtx, stateID)
+	if err != nil {
+		s.logger.WithContext(ctx).Warn("Could not look up the record block of an included state",
+			"stateId", stateID.String(), "error", err.Error())
+		return nil
+	}
+	return block
 }
 
 // proofIsIncluded reports whether the response carries an inclusion certificate; the
