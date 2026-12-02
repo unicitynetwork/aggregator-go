@@ -25,7 +25,7 @@ Response metadata is added to every recognized wait-bearing call that passes pre
 
 | Method | Success | Handled error |
 |---|---|---|
-| v2 | `{"proof":"<hex>","waitedMs":n}`, plus `"status"` iff `includeStatus:true` | `error.data.waitedMs` |
+| v2 | `{"proof":"<hex>","waitedMs":n}`, plus `"status"` iff `includeStatus:true`, plus `"recordBlockNumber"` when the state is included ([proof-status.md](proof-status.md#recordblocknumber)) | `error.data.waitedMs` |
 | batch | `result.waitedMs` next to `proofs` / `partitionView` | `error.data.waitedMs` after the existing members |
 
 - Errors with non-object data keep it as `data.originalData`; errors without data get `{"waitedMs":n}`.

@@ -18,19 +18,28 @@ const (
 )
 
 // IncludedProofStatusResponse is the get_inclusion_proof.v2 result with includeStatus=true:
-// {"proof": "<unchanged v2 hex-CBOR response>", "status": "<value>"}. Proof is
-// byte-identical to the result without the parameter in every case, including the
+// {"proof": "<unchanged v2 hex-CBOR response>", "status": "<value>", "recordBlockNumber"?: "<n>"}.
+// Proof is byte-identical to the result without the parameter in every case, including the
 // empty-proof shape of states which are not included.
 type IncludedProofStatusResponse struct {
 	Proof  *GetInclusionProofResponseV2 `json:"proof"`
 	Status ProofStatus                  `json:"status"`
+	// RecordBlockNumber names, for an included state, the block whose records include it: the
+	// block get_block_records lists its aggregator record in, on the same endpoint (a child block
+	// in child mode). It can differ from the proof's blockNumber, which names the block whose root
+	// the proof is checked against, usually the latest. Absent when the state is not included or
+	// the node cannot name the block. Like status it is an unauthenticated hint: the certificate does not cover it, so a
+	// client confirms it by reading that block's records.
+	RecordBlockNumber *BigInt `json:"recordBlockNumber,omitempty"`
 }
 
 // WaitedProofResponse is the get_inclusion_proof.v2 result of a request which carried waitMs:
-// {"proof": <unchanged hex>, "status"?: ..., "waitedMs": n}. Status is present iff
-// includeStatus was requested. waitedMs is unauthenticated timing metadata.
+// {"proof": <unchanged hex>, "status"?: ..., "waitedMs": n, "recordBlockNumber"?: "<n>"}. Status
+// is present iff includeStatus was requested. waitedMs is unauthenticated timing metadata.
 type WaitedProofResponse struct {
 	Proof    *GetInclusionProofResponseV2 `json:"proof"`
 	Status   *ProofStatus                 `json:"status,omitempty"`
 	WaitedMs uint64                       `json:"waitedMs"`
+	// RecordBlockNumber is as in IncludedProofStatusResponse.
+	RecordBlockNumber *BigInt `json:"recordBlockNumber,omitempty"`
 }

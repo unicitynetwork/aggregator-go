@@ -16,12 +16,24 @@ Values: `included` | `pending` | `expired` | `unknown`.
 Params: `{"stateId": "<hex>", "includeStatus": true}`. With the flag the result is an object
 
 ```json
-{"proof": "<unchanged v2 hex-CBOR response>", "status": "included|pending|expired|unknown"}
+{"proof": "<unchanged v2 hex-CBOR response>", "status": "included|pending|expired|unknown", "recordBlockNumber": "9073358"}
 ```
 
 `proof` is byte-identical to the result without the flag in every case, including the empty-proof shape of states that are
 not included (pinned by golden tests). Without the flag the result is byte-identical to before. Old servers ignore the
 unknown param (plain `json.Unmarshal`), so a **string result means "status unsupported"**.
+
+### `recordBlockNumber`
+
+For an included state, the object also names the block whose records include it: the block `get_block_records` lists
+its aggregator record in, on the same endpoint (a child block in child mode), as a decimal string. It can differ from the
+`blockNumber` inside `proof`, which names the block whose root the proof is checked against, usually the latest. It is
+absent when the state is not included, and when the node cannot name the block (the record lookup failed or ran past its
+1 s deadline, or no record is stored); the proof is served either way.
+
+Like `status` it is an **unauthenticated hint**: the certificate does not cover it. A client that relies on it confirms it
+by reading that block's records. It costs one indexed read by state ID per object answer of an included state, and
+nothing on the bare string result. The `waitMs` object carries it too (see [long-poll.md](long-poll.md)).
 
 ## `get_inclusion_proofs.v1`
 

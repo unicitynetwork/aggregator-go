@@ -337,6 +337,20 @@ func (as *AggregatorService) requestStillQueued(ctx context.Context, stateID api
 	return existing != nil && existing.ProcessedAt == nil
 }
 
+// RecordBlockNumber returns the number of the block whose records include stateID: the block
+// get_block_records lists its aggregator record in (a child block in child mode). Nil, with a nil
+// error, when no record of the state is finalized here. One indexed read by state ID.
+func (as *AggregatorService) RecordBlockNumber(ctx context.Context, stateID api.StateID) (*api.BigInt, error) {
+	record, err := as.storage.AggregatorRecordStorage().GetByStateID(ctx, stateID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get aggregator record: %w", err)
+	}
+	if record == nil {
+		return nil, nil
+	}
+	return record.BlockNumber, nil
+}
+
 // GetInclusionProofV2 retrieves a v2 inclusion proof for the given stateId.
 // Both standalone and child mode serve proofs against the current certified
 // SMT root. In child mode, the local child cert is composed with the stored

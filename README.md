@@ -402,7 +402,8 @@ The `stateId` must be exactly 64 hex characters (32 raw bytes).
 ```
 
 Optional `"includeStatus": true` returns `{"proof": "<the same hex string>", "status": "included|pending|expired|unknown"}`
-(an unauthenticated hint, see [docs/proof-status.md](docs/proof-status.md)); without it the result is exactly the
+(an unauthenticated hint, see [docs/proof-status.md](docs/proof-status.md)); for an included state the object also carries
+`"recordBlockNumber"`, the block whose records include it (also a hint). Without the flag the result is exactly the
 string below, and a server without the feature answers with the plain string.
 
 The `result` field is a hex-encoded CBOR array whose proof is tagged. Every inclusion proof carries
