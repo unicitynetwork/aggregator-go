@@ -125,7 +125,7 @@ func TestDiskSMTBFTShardSequentialRoundsMatchMemoryBackend(t *testing.T) {
 		expectedRoot, expectedStateIDs, expectedDropped := applyMemoryRound(t, ctx, log, memoryBackend, blockNumber, commitments)
 
 		require.Equal(t, api.HexBytes(expectedRoot), block.RootHash, "round %d root mismatch", blockNumber)
-		require.Equal(t, stateIDsFromAcks(expectedDropped), stateIDsFromAcks(diskDropped), "round %d dropped set mismatch", blockNumber)
+		require.Equal(t, stateIDsFromDrops(expectedDropped), stateIDsFromDrops(diskDropped), "round %d dropped set mismatch", blockNumber)
 
 		blockRecords, err := storage.AggregatorRecordStorage().GetByBlockNumber(ctx, block.Index)
 		require.NoError(t, err)
@@ -269,7 +269,7 @@ func finalizeManualDiskRound(
 	rm *RoundManager,
 	blockNumber uint64,
 	commitments []*models.CertificationRequest,
-) (*models.Block, []interfaces.CertificationRequestAck) {
+) (*models.Block, []commitmentDrop) {
 	t.Helper()
 
 	snapshot := testRMSnapshot(t, ctx, rm)
@@ -283,7 +283,7 @@ func finalizeManualDiskRound(
 	}
 	rm.roundMutex.Unlock()
 
-	var dropped []interfaces.CertificationRequestAck
+	var dropped []commitmentDrop
 	if len(commitments) > 0 {
 		var err error
 		rm.roundMutex.Lock()
@@ -340,7 +340,7 @@ func applyMemoryRound(
 	backend smtbackend.Backend,
 	blockNumber uint64,
 	commitments []*models.CertificationRequest,
-) ([]byte, []api.StateID, []interfaces.CertificationRequestAck) {
+) ([]byte, []api.StateID, []commitmentDrop) {
 	t.Helper()
 
 	snapshot := testBackendSnapshot(t, ctx, backend)
@@ -371,10 +371,10 @@ func applyMemoryRound(
 	return root, stateIDs, dropped
 }
 
-func stateIDsFromAcks(acks []interfaces.CertificationRequestAck) []api.StateID {
-	out := make([]api.StateID, len(acks))
-	for i, ack := range acks {
-		out[i] = ack.StateID
+func stateIDsFromDrops(drops []commitmentDrop) []api.StateID {
+	out := make([]api.StateID, len(drops))
+	for i, drop := range drops {
+		out[i] = drop.request.StateID
 	}
 	return out
 }
