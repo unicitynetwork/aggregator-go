@@ -42,6 +42,7 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/storage"
 	"github.com/unicitynetwork/aggregator-go/internal/storage/interfaces"
 	"github.com/unicitynetwork/aggregator-go/internal/testutil"
+	"github.com/unicitynetwork/aggregator-go/internal/testutil/mongotest"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 	"github.com/unicitynetwork/aggregator-go/pkg/jsonrpc"
 )
@@ -83,7 +84,7 @@ func setupMongoDBAndAggregator(t *testing.T, ctx context.Context) (string, func(
 	}()
 
 	// Start MongoDB container with replica set (required for transactions)
-	mongoContainer, err := mongodb.Run(ctx, "mongo:7.0", mongodb.WithReplicaSet("rs0"))
+	mongoContainer, err := mongotest.Run(ctx, "mongo:7.0", mongodb.WithReplicaSet("rs0"))
 	if err != nil {
 		t.Fatalf("Failed to start MongoDB container: %v", err)
 	}

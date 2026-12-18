@@ -24,6 +24,7 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/storage/mongodb"
 	redisStorage "github.com/unicitynetwork/aggregator-go/internal/storage/redis"
 	"github.com/unicitynetwork/aggregator-go/internal/testutil"
+	"github.com/unicitynetwork/aggregator-go/internal/testutil/mongotest"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
@@ -56,7 +57,7 @@ func (s *RecoveryTestSuite) SetupSuite() {
 	s.Require().NoError(err)
 
 	// Start MongoDB container with replica set (required for transactions)
-	mongoC, err := mongoContainer.Run(s.ctx, "mongo:7.0", mongoContainer.WithReplicaSet("rs0"))
+	mongoC, err := mongotest.Run(s.ctx, "mongo:7.0", mongoContainer.WithReplicaSet("rs0"))
 	s.Require().NoError(err)
 	s.mongoCleanup = func() {
 		_ = mongoC.Terminate(s.ctx)

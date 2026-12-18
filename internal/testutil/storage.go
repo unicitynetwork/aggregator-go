@@ -11,13 +11,14 @@ import (
 
 	"github.com/unicitynetwork/aggregator-go/internal/config"
 	"github.com/unicitynetwork/aggregator-go/internal/storage/mongodb"
+	"github.com/unicitynetwork/aggregator-go/internal/testutil/mongotest"
 )
 
 // SetupTestStorage creates a complete storage instance with MongoDB using testcontainers
 func SetupTestStorage(t *testing.T, conf config.Config) *mongodb.Storage {
 	ctx := context.Background()
 
-	container, err := mongoContainer.Run(ctx, "mongo:7.0", mongoContainer.WithReplicaSet("rs0"))
+	container, err := mongotest.Run(ctx, "mongo:7.0", mongoContainer.WithReplicaSet("rs0"))
 	if err != nil {
 		t.Skipf("Skipping MongoDB tests - cannot start MongoDB container (Docker not available?): %v", err)
 		return nil

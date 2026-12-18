@@ -5,9 +5,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/testcontainers/testcontainers-go/modules/mongodb"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
+
+	"github.com/unicitynetwork/aggregator-go/internal/testutil/mongotest"
 )
 
 const (
@@ -19,7 +20,7 @@ func setupTestDB(t *testing.T) *mongo.Database {
 	t.Helper()
 	ctx := t.Context()
 
-	mongoContainer, err := mongodb.Run(ctx, "mongo:7.0")
+	mongoContainer, err := mongotest.Run(ctx, "mongo:7.0")
 	if err != nil {
 		t.Skipf("Skipping MongoDB tests - cannot start MongoDB container: %v", err)
 	}

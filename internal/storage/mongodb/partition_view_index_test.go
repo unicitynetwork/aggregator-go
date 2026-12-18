@@ -16,6 +16,7 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 
 	"github.com/unicitynetwork/aggregator-go/internal/config"
+	"github.com/unicitynetwork/aggregator-go/internal/testutil/mongotest"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
@@ -35,7 +36,7 @@ func startMongoWith(t *testing.T, image string, replicaSet bool) (uri string, db
 	if replicaSet {
 		opts = append(opts, mongodb.WithReplicaSet("rs0"))
 	}
-	c, err := mongodb.Run(ctx, image, opts...)
+	c, err := mongotest.Run(ctx, image, opts...)
 	if err != nil {
 		t.Skipf("cannot start %s: %v", image, err)
 	}

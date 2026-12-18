@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	mongoContainer "github.com/testcontainers/testcontainers-go/modules/mongodb"
 	"github.com/unicitynetwork/aggregator-go/internal/config"
+	"github.com/unicitynetwork/aggregator-go/internal/testutil/mongotest"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
@@ -118,7 +119,7 @@ func TestMongoWriteConcern(t *testing.T) {
 func setupTransactionTestDB(t *testing.T) (*mongo.Client, *mongo.Database, func()) {
 	ctx := context.Background()
 
-	container, err := mongoContainer.Run(ctx, "mongo:7.0", mongoContainer.WithReplicaSet("rs0"))
+	container, err := mongotest.Run(ctx, "mongo:7.0", mongoContainer.WithReplicaSet("rs0"))
 	if err != nil {
 		t.Skipf("Skipping test - cannot start MongoDB container: %v", err)
 		return nil, nil, nil

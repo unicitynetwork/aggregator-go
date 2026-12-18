@@ -54,6 +54,7 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/storage"
 	"github.com/unicitynetwork/aggregator-go/internal/storage/interfaces"
 	"github.com/unicitynetwork/aggregator-go/internal/testutil"
+	"github.com/unicitynetwork/aggregator-go/internal/testutil/mongotest"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 	"github.com/unicitynetwork/aggregator-go/pkg/consolidation"
 )
@@ -790,7 +791,7 @@ func startMongoCleanly(t *testing.T) string {
 	t.Helper()
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ { // the shared colima VM can be too busy to finish a start in time
-		c, err := mongoContainer.Run(context.Background(), "mongo:7.0", mongoContainer.WithReplicaSet("rs0"))
+		c, err := mongotest.Run(context.Background(), "mongo:7.0", mongoContainer.WithReplicaSet("rs0"))
 		if c != nil {
 			t.Cleanup(func() { _ = c.Terminate(context.Background()) })
 		}
