@@ -1282,6 +1282,10 @@ func (q *recordingCommitmentQueue) MarkProcessed(context.Context, []interfaces.C
 	return nil
 }
 
+func (q *recordingCommitmentQueue) Discard(context.Context, []*models.CertificationRequest) ([]*models.CertificationRequest, error) {
+	return nil, nil
+}
+
 func (q *recordingCommitmentQueue) Delete(context.Context, []api.StateID) error {
 	return nil
 }

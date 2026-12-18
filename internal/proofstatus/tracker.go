@@ -347,6 +347,26 @@ func (t *Tracker) HeapLen() int {
 	return len(t.deadline)
 }
 
+// ResolveDiscard updates the hint for a retired delivery only if the tracker
+// still refers to its deadline. A newer admission may race the queue operation.
+func (t *Tracker) ResolveDiscard(id api.StateID, deadline uint64, expired bool) {
+	key := id.String()
+	t.mu.Lock()
+	entry := t.pending[key]
+	if entry != nil && (entry.deadline != deadline || entry.inRound) {
+		t.mu.Unlock()
+		return
+	}
+	t.deleteLocked(key)
+	if expired {
+		t.addExpiredLocked(key, t.cfg.Now())
+	}
+	t.gaugesLocked()
+	cb := t.notify
+	t.mu.Unlock()
+	fire(cb, expired || entry != nil)
+}
+
 // MarkExpired records state IDs dropped because their effective timeout passed.
 func (t *Tracker) MarkExpired(ids ...api.StateID) {
 	if len(ids) == 0 {

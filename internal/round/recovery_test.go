@@ -144,6 +144,53 @@ func TestStateIDsAndLeavesFromAggregatorRecordsBindsReferenceTime(t *testing.T) 
 	require.Equal(t, api.LeafValue(txHash.DataBytes(), referenceTime), leaves[0].Value)
 }
 
+func (s *RecoveryTestSuite) TestDuplicateRedisEntriesWaitForFinalization() {
+	t := s.T()
+	request := testutil.CreateTestCertificationRequest(t, "redis_duplicate_replay")
+	s.storeCommitmentsInRedis([]*models.CertificationRequest{request, request})
+	s.readPendingToMakeThemClaimed()
+	deliveries, err := s.commitmentQueue.GetAllPending(s.ctx)
+	require.NoError(t, err)
+	require.Len(t, deliveries, 2)
+	require.NotEqual(t, deliveries[0].StreamID, deliveries[1].StreamID)
+
+	rm := newStatusRM(t)
+	rm.storage = s.storage
+	rm.commitmentQueue = s.commitmentQueue
+	rm.config = &config.Config{}
+	rm.stateTracker = state.NewSyncStateTracker()
+	rm.startStatusRound(t, 1, 1000)
+	drops, err := rm.processMiniBatch(s.ctx, deliveries)
+	require.NoError(t, err)
+	require.Len(t, drops, 1)
+	rm.resolveDroppedCommitments(s.ctx, drops)
+
+	// A sweep can replay the very same stream ID during another minibatch.
+	drops, err = rm.processMiniBatch(s.ctx, deliveries[:1])
+	require.NoError(t, err)
+	require.Len(t, drops, 1)
+	rm.resolveDroppedCommitments(s.ctx, drops)
+	pending, err := s.commitmentQueue.CountUnprocessed(s.ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, pending)
+
+	root, err := rm.currentRound.Snapshot.RootHashRaw(s.ctx)
+	require.NoError(t, err)
+	block := models.NewBlock(rm.currentRound.Number, "unicity", 0, "1.0", "test", root, nil, nil, 1000)
+	storeDurableProposalForCurrentRound(t, s.ctx, rm, block)
+	require.NoError(t, rm.AbandonDurableProposal(s.ctx, block.Index, block.RootHash))
+	rm.currentRound.Snapshot.Discard(s.ctx)
+	rm.clearProofPending()
+	deliveries, err = s.commitmentQueue.GetAllPending(s.ctx)
+	require.NoError(t, err)
+	require.Len(t, deliveries, 2)
+
+	finalizeReplay(t, rm, 2, 1001, deliveries)
+	pending, err = s.commitmentQueue.CountUnprocessed(s.ctx)
+	require.NoError(t, err)
+	require.Zero(t, pending, "both stream entries for the finalized state are acknowledged")
+}
+
 // Helper to create and store test data
 func (s *RecoveryTestSuite) createTestData(blockNum int64, commitmentCount int, prefix string) ([]*models.CertificationRequest, *models.Block, []api.StateID) {
 	t := s.T()

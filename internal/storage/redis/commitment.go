@@ -106,7 +106,7 @@ func NewCommitmentStorage(client *redis.Client, streamName string, serverID stri
 }
 
 // ResetPendingSweep re-enables the pending-entry sweep. A running streamer will
-// notice this before its next new-message read and reclaim entries left unacked.
+// reclaim entries left unacked while allowing new reads between sweeps.
 func (cs *CommitmentStorage) ResetPendingSweep() {
 	cs.pendingSweepMu.Lock()
 	defer cs.pendingSweepMu.Unlock()
@@ -497,11 +497,6 @@ func (cs *CommitmentStorage) GetUnprocessedBatchWithCursor(ctx context.Context, 
 
 // MarkProcessed acknowledges commitments using their Redis stream IDs.
 func (cs *CommitmentStorage) MarkProcessed(ctx context.Context, entries []interfaces.CertificationRequestAck) error {
-	if len(entries) == 0 {
-		return nil
-	}
-	startTime := time.Now()
-
 	streamIDs := make([]string, len(entries))
 	for i, entry := range entries {
 		if entry.StreamID == "" {
@@ -509,6 +504,29 @@ func (cs *CommitmentStorage) MarkProcessed(ctx context.Context, entries []interf
 		}
 		streamIDs[i] = entry.StreamID
 	}
+	return cs.acknowledge(ctx, streamIDs)
+}
+
+// Discard retires the exact stream entries for terminally rejected requests.
+func (cs *CommitmentStorage) Discard(ctx context.Context, requests []*models.CertificationRequest) ([]*models.CertificationRequest, error) {
+	streamIDs := make([]string, len(requests))
+	for i, request := range requests {
+		if request.StreamID == "" {
+			return nil, fmt.Errorf("missing stream ID for stateID %s", request.StateID.String())
+		}
+		streamIDs[i] = request.StreamID
+	}
+	if err := cs.acknowledge(ctx, streamIDs); err != nil {
+		return nil, err
+	}
+	return requests, nil
+}
+
+func (cs *CommitmentStorage) acknowledge(ctx context.Context, streamIDs []string) error {
+	if len(streamIDs) == 0 {
+		return nil
+	}
+	startTime := time.Now()
 
 	ackBatchSize := cs.batchConfig.AckBatchSize
 	if ackBatchSize <= 0 {
@@ -821,6 +839,7 @@ func (cs *CommitmentStorage) trimStream(ctx context.Context) {
 // StreamCertificationRequests continuously streams commitments using blocking Redis reads
 // This streams commitments directly to the provided channel as they arrive
 func (cs *CommitmentStorage) StreamCertificationRequests(ctx context.Context, commitmentChan chan<- *models.CertificationRequest) error {
+	var nextPendingSweep time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -828,11 +847,12 @@ func (cs *CommitmentStorage) StreamCertificationRequests(ctx context.Context, co
 		case <-cs.stopChan:
 			return nil
 		default:
-			if !cs.pendingExhausted.Load() {
+			if !cs.pendingExhausted.Load() && !time.Now().Before(nextPendingSweep) {
 				if err := cs.drainPendingForConsumer(ctx, commitmentChan); err != nil {
 					return err
 				}
-				continue
+				// Repeated resets during a sweep must leave time for fresh reads.
+				nextPendingSweep = time.Now().Add(100 * time.Millisecond)
 			}
 
 			streams := cs.client.XReadGroup(ctx, &redis.XReadGroupArgs{

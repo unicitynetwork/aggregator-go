@@ -933,6 +933,10 @@ func (q *diskStartupCommitmentQueue) MarkProcessed(context.Context, []interfaces
 	return nil
 }
 
+func (q *diskStartupCommitmentQueue) Discard(context.Context, []*models.CertificationRequest) ([]*models.CertificationRequest, error) {
+	return nil, nil
+}
+
 func (q *diskStartupCommitmentQueue) Delete(context.Context, []api.StateID) error {
 	return nil
 }

@@ -209,19 +209,20 @@ type blockStatusUpdater interface {
 
 // AbandonDurableProposal removes an uncertified proposed block from the retry path.
 func (rm *RoundManager) AbandonDurableProposal(ctx context.Context, blockNumber *api.BigInt, rootHash api.HexBytes) error {
-	block, err := getBlockAnyFinalization(ctx, rm.storage, blockNumber)
-	if err != nil {
-		return fmt.Errorf("failed to load durable proposal block %s: %w", blockNumber.String(), err)
-	}
-	if block == nil || block.Finalized || block.Status != models.FinalityStatusProposed {
-		return nil
-	}
-	if !bytes.Equal(block.RootHash, rootHash) {
-		return fmt.Errorf("refusing to abandon durable proposal %s: stored root %s does not match expected root %s",
-			block.Index.String(), block.RootHash.String(), rootHash.String())
-	}
-
 	return rm.storage.WithTransaction(ctx, func(txCtx context.Context) error {
+		// Read finality inside the transaction that removes the records. A
+		// concurrently finalized proposal must retain its records.
+		block, err := getBlockAnyFinalization(txCtx, rm.storage, blockNumber)
+		if err != nil {
+			return fmt.Errorf("failed to load durable proposal block %s: %w", blockNumber.String(), err)
+		}
+		if block == nil || block.Finalized || block.Status != models.FinalityStatusProposed {
+			return nil
+		}
+		if !bytes.Equal(block.RootHash, rootHash) {
+			return fmt.Errorf("refusing to abandon durable proposal %s: stored root %s does not match expected root %s",
+				block.Index.String(), block.RootHash.String(), rootHash.String())
+		}
 		if updater, ok := rm.storage.BlockStorage().(blockStatusUpdater); ok {
 			if err := updater.SetStatus(txCtx, block.Index, models.FinalityStatusAbandoned); err != nil {
 				return err
@@ -447,29 +448,20 @@ func (rm *RoundManager) ackRecoveredProposalCommitments(ctx context.Context, blo
 	if rm.commitmentQueue == nil || len(stateIDs) == 0 {
 		return
 	}
+	ackEntries := rm.takeFinalizedStreamAcks(stateIDs, nil)
 	commitmentMap, err := rm.commitmentQueue.GetByStateIDs(ctx, stateIDs)
 	if err != nil {
-		rm.logger.WithContext(ctx).Warn("Failed to load durable proposal commitments for ack",
-			"blockNumber", blockNumber.String(),
-			"error", err.Error())
-		return
+		rm.logger.WithContext(ctx).Warn("Failed to load finalized commitments for ack",
+			"blockNumber", blockNumber.String(), "error", err.Error())
+		rm.signalRedisPendingSweepReset()
 	}
-	if len(commitmentMap) == 0 {
-		return
-	}
-	ackEntries := make([]interfaces.CertificationRequestAck, 0, len(commitmentMap))
 	for _, commitment := range commitmentMap {
 		ackEntries = append(ackEntries, interfaces.CertificationRequestAck{
 			StateID:  commitment.StateID,
 			StreamID: commitment.StreamID,
 		})
 	}
-	if err := rm.commitmentQueue.MarkProcessed(ctx, ackEntries); err != nil {
-		rm.logger.WithContext(ctx).Warn("Failed to ack durable proposal commitments",
-			"blockNumber", blockNumber.String(),
-			"commitments", len(ackEntries),
-			"error", err.Error())
-	}
+	rm.ackFinalizedCommitments(ctx, ackEntries)
 }
 
 func recoverMissingSMTNodes(

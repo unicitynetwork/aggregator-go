@@ -25,12 +25,12 @@ import (
 
 // processMiniBatch processes a small batch of commitments into the SMT for efficiency
 // NOTE: The caller is expected to hold rm.roundMutex when calling this function
-// and ACK returned dropped entries after releasing it.
-func (rm *RoundManager) processMiniBatch(ctx context.Context, commitments []*models.CertificationRequest) ([]interfaces.CertificationRequestAck, error) {
+// and resolve dropped entries after releasing it.
+func (rm *RoundManager) processMiniBatch(ctx context.Context, commitments []*models.CertificationRequest) ([]commitmentDrop, error) {
 	return rm.processMiniBatchForRound(ctx, rm.currentRound, commitments)
 }
 
-func (rm *RoundManager) processMiniBatchForRound(ctx context.Context, round *Round, commitments []*models.CertificationRequest) ([]interfaces.CertificationRequestAck, error) {
+func (rm *RoundManager) processMiniBatchForRound(ctx context.Context, round *Round, commitments []*models.CertificationRequest) ([]commitmentDrop, error) {
 	if len(commitments) == 0 {
 		return nil, nil
 	}
@@ -41,7 +41,7 @@ func (rm *RoundManager) processMiniBatchForRound(ctx context.Context, round *Rou
 	// Convert commitments to backend leaf inputs, tracking valid commitments.
 	leaves := make([]smtbackend.LeafInput, 0, len(commitments))
 	validCommitments := make([]*models.CertificationRequest, 0, len(commitments))
-	expired := make([]interfaces.CertificationRequestAck, 0)
+	var expired []commitmentDrop
 	for _, commitment := range commitments {
 		leaf, err := materializeCommitmentLeaf(commitment, round.ReferenceTime)
 		if err != nil {
@@ -55,12 +55,7 @@ func (rm *RoundManager) processMiniBatchForRound(ctx context.Context, round *Rou
 					"effectiveTimeout", commitment.EffectiveTimeout,
 					"referenceTime", round.ReferenceTime)
 				metrics.CommitmentsDroppedExpired.Inc()
-				// remembered (bounded) so status queries can say "expired", not "unknown"
-				rm.statusTracker.MarkExpired(commitment.StateID)
-				expired = append(expired, interfaces.CertificationRequestAck{
-					StateID:  commitment.StateID,
-					StreamID: commitment.StreamID,
-				})
+				expired = append(expired, commitmentDrop{request: commitment, expired: true})
 				continue
 			}
 			rm.logger.WithContext(ctx).Error("Failed to create leaf input",
@@ -84,7 +79,6 @@ func (rm *RoundManager) processMiniBatchForRound(ctx context.Context, round *Rou
 		round.PendingLeaves = append(round.PendingLeaves, addedLeaves...)
 		round.PendingCommitments = append(round.PendingCommitments, addedCommitments...)
 		rm.markProofsPending(addedCommitments)
-		rm.clearStaleAdmissionMarks(dropped)
 		return append(expired, dropped...), nil
 	}
 
@@ -578,6 +572,7 @@ func (rm *RoundManager) reconcileRecoveredFinalization(ctx context.Context, reco
 
 	rm.publishRecoveredBlock(ctx, blockNumber)
 	rm.clearProofStateIDsPending(recoveryResult.StateIDs)
+	rm.ackFinalizedCommitments(ctx, rm.takeFinalizedStreamAcks(recoveryResult.StateIDs, nil))
 	return nil
 }
 
@@ -701,6 +696,9 @@ func (rm *RoundManager) FinalizeBlock(ctx context.Context, block *models.Block) 
 				snapshot.Discard(ctx)
 			}
 			rm.clearFinalizedRound(round, block)
+			notifyOnce()
+			rm.takeFinalizedStreamAcks(stateIDs, nil)
+			rm.signalRedisPendingSweepReset()
 			rm.logger.WithContext(ctx).Info("Block already finalized with matching local SMT root, skipping duplicate finalization",
 				"blockNumber", block.Index.String())
 			return nil
@@ -818,12 +816,7 @@ func (rm *RoundManager) FinalizeBlock(ctx context.Context, block *models.Block) 
 	ackDuration := time.Duration(0)
 	if len(ackEntries) > 0 {
 		ackStart := time.Now()
-		if err := rm.commitmentQueue.MarkProcessed(ctx, ackEntries); err != nil {
-			rm.logger.WithContext(ctx).Warn("Failed to mark finalized commitments as processed; recovery will retry cleanup",
-				"blockNumber", block.Index.String(),
-				"commitments", len(ackEntries),
-				"error", err.Error())
-		}
+		rm.ackFinalizedCommitments(ctx, rm.takeFinalizedStreamAcks(stateIDs, ackEntries))
 		ackDuration = time.Since(ackStart)
 	}
 

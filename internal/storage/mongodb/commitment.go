@@ -32,15 +32,64 @@ func NewCommitmentStorage(db *mongo.Database) *CommitmentStorage {
 
 // Store stores a new commitment
 func (cs *CommitmentStorage) Store(ctx context.Context, commitment *models.CertificationRequest) error {
-	_, err := cs.collection.InsertOne(ctx, commitment.ToBSON())
-	if err != nil {
-		if mongo.IsDuplicateKeyError(err) {
-			// the same state ID is already queued
-			return fmt.Errorf("failed to store commitment: %w: %w", interfaces.ErrDuplicateKey, err)
+	request := commitment.ToBSON()
+	_, err := cs.collection.InsertOne(ctx, request)
+	if !mongo.IsDuplicateKeyError(err) {
+		if err != nil {
+			return fmt.Errorf("failed to store commitment: %w", err)
 		}
-		return fmt.Errorf("failed to store commitment: %w", err)
+		return nil
 	}
-	return nil
+
+	reopened, reopenErr := cs.reopenLostCommitment(ctx, request, commitment.StateID)
+	if reopenErr != nil {
+		return fmt.Errorf("failed to reopen commitment: %w: %w", interfaces.ErrDuplicateKey, reopenErr)
+	}
+	if reopened {
+		return nil
+	}
+	return fmt.Errorf("failed to store commitment: %w: %w", interfaces.ErrDuplicateKey, err)
+}
+
+// reopenLostCommitment handles rows the old round manager acknowledged before finalization.
+// Only the same signed request can reopen a row. A new admission renews a service-assigned
+// timeout, while the signed deadline, if present, is unchanged.
+func (cs *CommitmentStorage) reopenLostCommitment(ctx context.Context, request *models.CertificationRequestBSON, stateID api.StateID) (bool, error) {
+	data := request.CertificationData
+	filter := bson.M{
+		"stateId":                           request.StateID,
+		"version":                           request.Version,
+		"certificationData.ownerPredicate":  data.OwnerPredicate,
+		"certificationData.sourceStateHash": data.SourceStateHash,
+		"certificationData.transactionHash": data.TransactionHash,
+		"certificationData.expiresAt":       data.ExpiresAt,
+		"certificationData.witness":         data.Witness,
+		"processedAt":                       bson.M{"$exists": true},
+	}
+	var row struct {
+		ID          primitive.ObjectID `bson:"_id"`
+		ProcessedAt time.Time          `bson:"processedAt"`
+	}
+	err := cs.collection.FindOne(ctx, filter, options.FindOne().SetProjection(bson.M{"processedAt": 1})).Decode(&row)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	record, err := NewAggregatorRecordStorage(cs.collection.Database()).GetByStateID(ctx, stateID)
+	if err != nil || record != nil {
+		return false, err
+	}
+
+	// Compare the acknowledgement we read, so a concurrent retry or a newer
+	// acknowledgement wins. Any finalization concurrent with this update also
+	// makes the state ineligible for a second leaf.
+	result, err := cs.collection.UpdateOne(ctx, bson.M{"_id": row.ID, "processedAt": row.ProcessedAt}, bson.M{
+		"$unset": bson.M{"processedAt": ""},
+		"$set":   bson.M{"effectiveTimeout": request.EffectiveTimeout},
+	})
+	return err == nil && result.ModifiedCount == 1, err
 }
 
 // GetByStateID retrieves a certification request by state ID
@@ -128,7 +177,7 @@ func (cs *CommitmentStorage) MarkProcessed(ctx context.Context, entries []interf
 		stateIDs[i] = entry.StateID.String()
 	}
 
-	filter := bson.M{"stateId": bson.M{"$in": stateIDs}}
+	filter := bson.M{"stateId": bson.M{"$in": stateIDs}, "processedAt": bson.M{"$exists": false}}
 	update := bson.M{"$set": bson.M{"processedAt": time.Now()}}
 
 	_, err := cs.collection.UpdateMany(ctx, filter, update)
@@ -137,6 +186,36 @@ func (cs *CommitmentStorage) MarkProcessed(ctx context.Context, entries []interf
 	}
 
 	return nil
+}
+
+// Discard removes the exact queue rows, so a stale delivery cannot delete a
+// replacement request for the same state.
+func (cs *CommitmentStorage) Discard(ctx context.Context, requests []*models.CertificationRequest) ([]*models.CertificationRequest, error) {
+	retired := make([]*models.CertificationRequest, 0, len(requests))
+	for _, request := range requests {
+		if request.ID.IsZero() {
+			continue
+		}
+		// A stale delivery can predate recovery of this same row, which may
+		// have renewed its service-assigned deadline.
+		deadline := any(request.EffectiveTimeout)
+		if request.EffectiveTimeout == 0 {
+			deadline = bson.M{"$in": bson.A{0, nil}}
+		}
+		filter := bson.M{
+			"_id": request.ID, "effectiveTimeout": deadline,
+			"processedAt": bson.M{"$exists": false},
+		}
+		err := cs.collection.FindOneAndDelete(ctx, filter, options.FindOneAndDelete().SetProjection(bson.M{"_id": 1})).Err()
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			continue
+		}
+		if err != nil {
+			return retired, fmt.Errorf("failed to discard commitment: %w", err)
+		}
+		retired = append(retired, request)
+	}
+	return retired, nil
 }
 
 // Delete removes processed commitments
