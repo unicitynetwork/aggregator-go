@@ -1,4 +1,4 @@
-.PHONY: build test clean run lint fmt vet performance-test
+.PHONY: build test test-race test-docker test-docker-race test-docker-rocksdb test-docker-e2e test-docker-all clean run lint fmt vet performance-test
 
 # Build variables
 BINARY_NAME=aggregator
@@ -30,6 +30,30 @@ test:
 test-race:
 	@echo "Running tests with race detection..."
 	@go test $(GO_BUILD_FLAGS) -race -v ./...
+
+# Run tests in the test runner container (scripts/test-in-docker.sh): the host
+# needs only Docker. TEST_ARGS replaces the go test arguments of test-docker and
+# test-docker-race, for example TEST_ARGS='-v -run TestX ./internal/round/'.
+TEST_ARGS ?= ./...
+
+test-docker:
+	@scripts/test-in-docker.sh go test $(TEST_ARGS)
+
+test-docker-race:
+	@scripts/test-in-docker.sh go test -race $(TEST_ARGS)
+
+# The rocksdb-gated tests, selected as the CI test-rocksdb job selects them
+test-docker-rocksdb:
+	@scripts/test-in-docker.sh scripts/test-rocksdb-gated.sh
+
+# The e2e_bft end-to-end tests. TestBFTIntegratedMeasurement, also behind
+# e2e_bft, is a long measurement and runs only when asked for:
+#   scripts/test-in-docker.sh go test -tags e2e_bft -run TestBFTIntegratedMeasurement -timeout 70m ./test/integration/
+test-docker-e2e:
+	@scripts/test-in-docker.sh go test -tags e2e_bft -run '^(TestBFTShardingE2E|TestBFTConsolidationE2E)$$' -timeout 30m ./test/integration/
+
+# The default suite, the rocksdb-gated tests and the e2e_bft tests
+test-docker-all: test-docker test-docker-rocksdb test-docker-e2e
 
 # Run benchmarks
 benchmark:
