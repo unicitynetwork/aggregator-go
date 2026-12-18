@@ -658,6 +658,9 @@ make test
 # Run with race detection
 make test-race
 
+# Run tests in a container; the host needs only Docker (see below)
+make test-docker
+
 # Format code
 make fmt
 
@@ -667,6 +670,24 @@ make lint
 # Clean build artifacts
 make clean
 ```
+
+### Running tests in Docker
+
+`scripts/test-in-docker.sh` runs a command, `go test ./...` by default, in a container with the toolchain CI uses: Go 1.25 and RocksDB from Ubuntu 24.04 (`test/docker/Dockerfile`). The host needs nothing but Docker. The checkout is mounted, so code changes need no image rebuild, and the command runs as your user. The containers the tests start (MongoDB, Redis, bft-core) run on the host's Docker daemon, and the runner uses the host's network to reach them, which is why it is meant for Linux hosts.
+
+```bash
+make test-docker            # go test ./...
+make test-docker-race       # go test -race ./...
+make test-docker-rocksdb    # the rocksdb-gated tests, as CI runs them
+make test-docker-e2e        # the e2e_bft end-to-end tests
+make test-docker-all        # default suite, rocksdb-gated and e2e_bft tests
+
+# Other go test arguments, or any command
+make test-docker TEST_ARGS='-v -run TestStartNewRound ./internal/round/'
+scripts/test-in-docker.sh go vet -tags rocksdb ./...
+```
+
+Environment variables reach the container only when named in `TEST_DOCKER_ENV`, for example `TEST_DOCKER_ENV=CONSOLIDATION_E2E_SHARDS CONSOLIDATION_E2E_SHARDS=1 make test-docker-e2e`. The Go module and build caches persist in `~/.cache/aggregator-go-test`.
 
 ### Docker
 

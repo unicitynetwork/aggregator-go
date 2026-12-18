@@ -65,20 +65,7 @@ jobs:
       - name: build (rocksdb)
         run: make build
       - name: test (rocksdb-gated only)
-        run: |
-          # Discover the packages and test functions gated behind
-          # `//go:build rocksdb`, then run ONLY those tests. This skips the
-          # non-gated tests that share the round/service/backend packages (the
-          # default `test` job already covers them) and stays self-maintaining
-          # as gated tests are added.
-          set -euo pipefail
-          files=$(grep -rl --include='*_test.go' -- '//go:build rocksdb' .)
-          if [ -z "$files" ]; then
-            echo "::error::no //go:build rocksdb test files found"; exit 1
-          fi
-          pkgs=$(printf '%s\n' "$files" | xargs -n1 dirname | sort -u)
-          names=$(printf '%s\n' "$files" | xargs grep -hoE '^func Test[A-Za-z0-9_]+' \
-            | sed 's/^func //' | sort -u | paste -sd'|' -)
-          echo "Gated packages:"; printf '  %s\n' $pkgs
-          echo "Running $(printf '%s' "$names" | tr '|' '\n' | grep -c .) gated tests"
-          go test -tags rocksdb -v -run "^(${names})$" $pkgs
+        # Runs ONLY the tests gated behind `//go:build rocksdb`; the default
+        # `test` job covers the rest. `make test-docker-rocksdb` runs the same
+        # selection locally.
+        run: scripts/test-rocksdb-gated.sh -v

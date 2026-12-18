@@ -170,7 +170,9 @@ func TestBFTShardingE2E(t *testing.T) {
 			ExpectedShardID: sid0,
 		})
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "unicity certificate verification failed")
+		// The verifier refuses a context for any partition but the aggregation
+		// partition before it looks at the certificate.
+		require.Contains(t, err.Error(), "is not the aggregation partition")
 	})
 }
 
@@ -539,7 +541,8 @@ func startBFTShardAggregator(ctx context.Context, t *testing.T, opts bftAggregat
 		},
 		Signing: config.SigningConfig{KeyConf: keyConf},
 		Processing: config.ProcessingConfig{
-			BatchLimit: 1000, MaxCommitmentsPerRound: 1000,
+			BatchLimit: 1000, MaxCommitmentsPerRound: 1000, CommitmentStreamBufferSize: 50000,
+			CollectPhaseDuration: 200 * time.Millisecond, CollectMiniBatchSize: 500,
 		},
 		Storage: config.StorageConfig{
 			UseRedisForCommitments: true,
