@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"github.com/testcontainers/testcontainers-go/modules/mongodb"
 	"go.mongodb.org/mongo-driver/event"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
@@ -23,6 +22,7 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/smt"
 	mongostore "github.com/unicitynetwork/aggregator-go/internal/storage/mongodb"
 	"github.com/unicitynetwork/aggregator-go/internal/testutil/measure"
+	"github.com/unicitynetwork/aggregator-go/internal/testutil/mongotest"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 	"github.com/unicitynetwork/aggregator-go/pkg/jsonrpc"
 )
@@ -247,7 +247,7 @@ func Test_ScalingBatchIDsMongo(t *testing.T) {
 	e.fill(4096-256, 3)
 	e.finalizeCertified(8)
 
-	mc, err := mongodb.Run(ctx, "mongo:7.0")
+	mc, err := mongotest.Run(ctx, "mongo:7.0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = mc.Terminate(context.Background()) })
 	uri, err := mc.ConnectionString(ctx)

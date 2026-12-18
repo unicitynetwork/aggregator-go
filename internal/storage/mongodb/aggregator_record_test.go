@@ -11,13 +11,13 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/testcontainers/testcontainers-go/modules/mongodb"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/event"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 
 	"github.com/unicitynetwork/aggregator-go/internal/models"
+	"github.com/unicitynetwork/aggregator-go/internal/testutil/mongotest"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
@@ -32,7 +32,7 @@ func setupAggregatorRecordTestDBWithOptions(t *testing.T, extra ...*options.Clie
 	ctx := context.Background()
 
 	// Create MongoDB container
-	mongoContainer, err := mongodb.Run(ctx, "mongo:7.0")
+	mongoContainer, err := mongotest.Run(ctx, "mongo:7.0")
 	if err != nil {
 		t.Fatalf("Failed to start MongoDB container: %v", err)
 	}

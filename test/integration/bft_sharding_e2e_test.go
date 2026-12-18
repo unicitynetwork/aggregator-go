@@ -44,6 +44,7 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/smt"
 	"github.com/unicitynetwork/aggregator-go/internal/storage"
 	"github.com/unicitynetwork/aggregator-go/internal/testutil"
+	"github.com/unicitynetwork/aggregator-go/internal/testutil/mongotest"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
@@ -179,7 +180,7 @@ func TestBFTShardingE2E(t *testing.T) {
 
 func startMongo(ctx context.Context, t *testing.T) string {
 	t.Helper()
-	c, err := mongoContainer.Run(ctx, "mongo:7.0", mongoContainer.WithReplicaSet("rs0"))
+	c, err := mongotest.Run(ctx, "mongo:7.0", mongoContainer.WithReplicaSet("rs0"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Terminate(ctx) })
 	uri, err := c.ConnectionString(ctx)

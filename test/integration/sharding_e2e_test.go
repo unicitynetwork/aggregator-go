@@ -27,6 +27,7 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/smt"
 	"github.com/unicitynetwork/aggregator-go/internal/storage"
 	"github.com/unicitynetwork/aggregator-go/internal/testutil"
+	"github.com/unicitynetwork/aggregator-go/internal/testutil/mongotest"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
@@ -41,7 +42,7 @@ func TestShardingE2E(t *testing.T) {
 	defer redis.Terminate(ctx)
 	redisURI, _ := redis.ConnectionString(ctx)
 
-	mongo, err := mongoContainer.Run(ctx, "mongo:7.0", mongoContainer.WithReplicaSet("rs0"))
+	mongo, err := mongotest.Run(ctx, "mongo:7.0", mongoContainer.WithReplicaSet("rs0"))
 	require.NoError(t, err)
 	defer mongo.Terminate(ctx)
 	mongoURI, _ := mongo.ConnectionString(ctx)

@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	tcmongodb "github.com/testcontainers/testcontainers-go/modules/mongodb"
 	"github.com/unicitynetwork/bft-go-base/types"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -26,6 +25,7 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/logger"
 	"github.com/unicitynetwork/aggregator-go/internal/models"
 	"github.com/unicitynetwork/aggregator-go/internal/storage/mongodb"
+	"github.com/unicitynetwork/aggregator-go/internal/testutil/mongotest"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
@@ -40,7 +40,7 @@ func setupTestClient(t *testing.T) *mongo.Client {
 	t.Helper()
 	ctx := t.Context()
 
-	container, err := tcmongodb.Run(ctx, "mongo:7.0")
+	container, err := mongotest.Run(ctx, "mongo:7.0")
 	if err != nil {
 		t.Skipf("Skipping MongoDB tests - cannot start MongoDB container: %v", err)
 	}
