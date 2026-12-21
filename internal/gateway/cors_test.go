@@ -9,11 +9,27 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/unicitynetwork/bft-go-base/types"
 
 	"github.com/unicitynetwork/aggregator-go/internal/config"
 	"github.com/unicitynetwork/aggregator-go/internal/logger"
+	"github.com/unicitynetwork/aggregator-go/pkg/api"
 	"github.com/unicitynetwork/aggregator-go/pkg/jsonrpc"
 )
+
+type corsService struct{ Service }
+
+func (corsService) GetHealthStatus(context.Context) (*api.HealthStatus, error) {
+	return &api.HealthStatus{Status: api.HealthStatusOk}, nil
+}
+
+func (corsService) GetLatestTrustBase(context.Context) (*types.RootTrustBaseV1, error) {
+	return &types.RootTrustBaseV1{Epoch: 1}, nil
+}
+
+func (corsService) GetTrustBases(context.Context, uint64, uint64) ([]*types.RootTrustBaseV1, error) {
+	return []*types.RootTrustBaseV1{{Epoch: 1}}, nil
+}
 
 func corsServer(t *testing.T, enabled bool) *Server {
 	t.Helper()
@@ -22,7 +38,7 @@ func corsServer(t *testing.T, enabled bool) *Server {
 	cfg := &config.Config{}
 	cfg.Server = config.ServerConfig{ConcurrencyLimit: 10, EnableCORS: enabled}
 	cfg.Sharding.Mode = config.ShardingModeStandalone
-	srv := NewServer(cfg, log, nil)
+	srv := NewServer(cfg, log, corsService{})
 	srv.rpcServer.RegisterMethod("busy", func(context.Context, json.RawMessage) (interface{}, *jsonrpc.Error) {
 		return nil, jsonrpc.NewDetailedError(jsonrpc.ConcurrencyLimitCode, "Concurrency limit exceeded", "busy", "active_requests", true, nil)
 	})
@@ -58,11 +74,19 @@ func TestCORS_JSONRPCRouteOnly(t *testing.T) {
 		require.Equal(t, "GET, POST, OPTIONS", rec.Header().Get("Access-Control-Allow-Methods"))
 	})
 	t.Run("other routes carry no CORS headers", func(t *testing.T) {
-		for _, route := range []struct{ method, path string }{
-			{http.MethodGet, "/health"}, {http.MethodGet, "/metrics"}, {http.MethodGet, "/api/v1/trustbases"},
-			{http.MethodPut, "/api/v1/trustbases"}, {http.MethodOptions, "/health"}, {http.MethodOptions, "/api/v1/trustbases"},
+		for _, route := range []struct {
+			method, path string
+			status       int
+		}{
+			{http.MethodGet, "/health", http.StatusOK},
+			{http.MethodGet, "/metrics", http.StatusOK},
+			{http.MethodGet, "/api/v1/trustbases", http.StatusOK},
+			{http.MethodPut, "/api/v1/trustbases", http.StatusBadRequest},
+			{http.MethodOptions, "/health", http.StatusNotFound},
+			{http.MethodOptions, "/api/v1/trustbases", http.StatusNotFound},
 		} {
 			rec := do(route.method, route.path, "")
+			require.Equal(t, route.status, rec.Code, route.method+" "+route.path)
 			require.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"), route.method+" "+route.path)
 			require.Empty(t, rec.Header().Get("Access-Control-Allow-Methods"), route.method+" "+route.path)
 		}
