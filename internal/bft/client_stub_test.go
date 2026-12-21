@@ -18,6 +18,7 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/events"
 	"github.com/unicitynetwork/aggregator-go/internal/logger"
 	"github.com/unicitynetwork/aggregator-go/internal/models"
+	"github.com/unicitynetwork/aggregator-go/internal/proofmaterial"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
@@ -69,6 +70,7 @@ type stubRoundManager struct {
 	durableRecoveryBlock   *api.BigInt
 	durableRecoveryRoot    api.HexBytes
 	durableRecoveryCert    api.HexBytes
+	durableRecoveryView    api.HexBytes
 	durableRecoveryCallCnt int
 	durableRecoveryErr     error
 	durableLoadedBlock     *models.Block
@@ -111,10 +113,11 @@ func (m *stubRoundManager) CommittedRoot(context.Context) ([]byte, *api.BigInt, 
 	return m.committedRoot, m.committedBlock, nil
 }
 
-func (m *stubRoundManager) FinalizeCertifiedProposal(_ context.Context, blockNumber *api.BigInt, rootHash api.HexBytes, unicityCertificate api.HexBytes) (bool, error) {
+func (m *stubRoundManager) FinalizeCertifiedProposal(_ context.Context, blockNumber *api.BigInt, rootHash api.HexBytes, unicityCertificate, partitionView api.HexBytes) (bool, error) {
 	m.durableRecoveryCallCnt++
 	m.durableRecoveryBlock = api.NewBigInt(new(big.Int).Set(blockNumber.Int))
 	m.durableRecoveryRoot = append(api.HexBytes(nil), rootHash...)
+	m.durableRecoveryView = append(api.HexBytes(nil), partitionView...)
 	m.durableRecoveryCert = append(api.HexBytes(nil), unicityCertificate...)
 	return m.durableRecovered, m.durableRecoveryErr
 }
@@ -287,9 +290,14 @@ func TestBFTClientNoProposedBlockFinalizesDurableProposal(t *testing.T) {
 	client.lastRootRound.Store(20)
 	client.nextExpectedRound.Store(12)
 
+	uc := testUnicityCertificate(12, 21, certifiedRoot, committedRoot)
+	digest, _, err := proofmaterial.DigestOfUC(testUnicityCertificate(12, 22, certifiedRoot, committedRoot))
+	require.NoError(t, err)
+	client.proofStaging = proofmaterial.NewStaging(1)
+	client.proofStaging.Put(digest, []byte("staged"))
 	err = client.handleUnicityCertificate(
 		t.Context(),
-		testUnicityCertificate(12, 21, certifiedRoot, committedRoot),
+		uc,
 		&certification.TechnicalRecord{Round: 13, Epoch: 1},
 	)
 
@@ -298,6 +306,7 @@ func TestBFTClientNoProposedBlockFinalizesDurableProposal(t *testing.T) {
 	require.EqualValues(t, 12, rm.durableRecoveryBlock.Uint64())
 	require.Equal(t, api.HexBytes(certifiedRoot), rm.durableRecoveryRoot)
 	require.NotEmpty(t, rm.durableRecoveryCert)
+	require.Empty(t, rm.durableRecoveryView)
 	require.Len(t, rm.startedRounds, 1)
 	require.EqualValues(t, 13, rm.startedRounds[0].Uint64())
 	require.Empty(t, rm.finalizedBlocks)
@@ -337,9 +346,14 @@ func TestBFTClientResumedDurableProposalFinalizesWithoutActiveRound(t *testing.T
 	client.lastRootRound.Store(20)
 	client.nextExpectedRound.Store(12)
 
+	uc := testUnicityCertificate(12, 21, proposalRoot, committedRoot)
+	digest, _, err := proofmaterial.DigestOfUC(uc)
+	require.NoError(t, err)
+	client.proofStaging = proofmaterial.NewStaging(1)
+	client.proofStaging.Put(digest, []byte("staged"))
 	err = client.handleUnicityCertificate(
 		t.Context(),
-		testUnicityCertificate(12, 21, proposalRoot, committedRoot),
+		uc,
 		&certification.TechnicalRecord{Round: 13, Epoch: 1},
 	)
 
@@ -348,6 +362,7 @@ func TestBFTClientResumedDurableProposalFinalizesWithoutActiveRound(t *testing.T
 	require.EqualValues(t, 12, rm.durableRecoveryBlock.Uint64())
 	require.Equal(t, proposalRoot, rm.durableRecoveryRoot)
 	require.NotEmpty(t, rm.durableRecoveryCert)
+	require.Equal(t, api.HexBytes("staged"), rm.durableRecoveryView)
 	require.Zero(t, rm.finalizeBlockCallCnt)
 	require.Empty(t, rm.finalizedBlocks)
 	require.Len(t, rm.startedRounds, 1)

@@ -22,11 +22,15 @@ type RecoveryResult struct {
 
 // FinalizeCertifiedProposal completes a previously stored proposed block when
 // BFT returns the UC after this process lost its in-memory proposedBlock.
+// Only a view staged for these exact UC bytes can be stored at finalization.
+// If recovery wins before it arrives, a synced follower returns retryable
+// partition_view_unavailable for latest sharded proofs until the next
+// certified block with a view. Finalized rows are never backfilled.
 func (rm *RoundManager) FinalizeCertifiedProposal(
 	ctx context.Context,
 	blockNumber *api.BigInt,
 	rootHash api.HexBytes,
-	unicityCertificate api.HexBytes,
+	unicityCertificate, partitionView api.HexBytes,
 ) (bool, error) {
 	if rm.smtBackend == nil {
 		return false, fmt.Errorf("SMT backend not initialized")
@@ -54,6 +58,9 @@ func (rm *RoundManager) FinalizeCertifiedProposal(
 	if !bytes.Equal(block.UnicityCertificate, unicityCertificate) {
 		// a persisted partition view belongs to the UC bytes it arrived with
 		block.PartitionView = nil
+	}
+	if len(block.PartitionView) == 0 {
+		block.PartitionView = partitionView
 	}
 	block.UnicityCertificate = unicityCertificate
 

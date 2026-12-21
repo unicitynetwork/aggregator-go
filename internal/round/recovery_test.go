@@ -441,7 +441,7 @@ func (s *RecoveryTestSuite) Test04c_FinalizeCertifiedProposalFromDurableRecordsW
 	)
 	require.NoError(t, err)
 
-	recovered, err := rm.FinalizeCertifiedProposal(s.ctx, block.Index, block.RootHash, proposalUC)
+	recovered, err := rm.FinalizeCertifiedProposal(s.ctx, block.Index, block.RootHash, proposalUC, nil)
 	require.NoError(t, err)
 	require.True(t, recovered)
 
@@ -578,7 +578,7 @@ func (s *RecoveryTestSuite) Test04e_OrphanStagedRecordsDoNotAttachToReusedBlockN
 	)
 	require.NoError(t, err)
 
-	recovered, err := rm.FinalizeCertifiedProposal(s.ctx, winnerBlock.Index, winnerBlock.RootHash, api.NewHexBytes([]byte{0x04, 0x0e}))
+	recovered, err := rm.FinalizeCertifiedProposal(s.ctx, winnerBlock.Index, winnerBlock.RootHash, api.NewHexBytes([]byte{0x04, 0x0e}), nil)
 	require.NoError(t, err)
 	require.True(t, recovered)
 
