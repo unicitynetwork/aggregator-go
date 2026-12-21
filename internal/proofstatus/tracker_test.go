@@ -287,6 +287,37 @@ func TestPendingEntryCap(t *testing.T) {
 	require.True(t, tr.MarkPending(sid(149), 1<<40), "room again once entries leave")
 }
 
+func TestAdmissionAtCapacityReconcilesOnlyPriorExpiry(t *testing.T) {
+	// Distinct observations can have the same wall-clock timestamp.
+	tr := New(Config{MaxPending: 1, Now: func() time.Time { return time.Unix(1000, 0) }})
+	id := sid(1)
+	tr.MarkExpired(id)
+	require.True(t, tr.MarkPending(sid(2), 500))
+
+	added, reject := tr.BeginAdmission(id, 600)
+	require.False(t, added)
+	require.Equal(t, api.ProofStatusExpired, tr.Status(id))
+	reject(0)
+	require.Equal(t, api.ProofStatusExpired, tr.Status(id))
+
+	_, late := tr.BeginAdmission(id, 600)
+	tr.MarkExpired(id)
+	late(600)
+	require.Equal(t, api.ProofStatusExpired, tr.Status(id), "preserve a newer expiry")
+
+	_, accept := tr.BeginAdmission(id, 700)
+	accept(700)
+	require.Equal(t, api.ProofStatusUnknown, tr.Status(id))
+	require.Equal(t, api.ProofStatusPending, tr.Status(sid(2)))
+	pending, expired := tr.Counts()
+	require.Equal(t, 1, pending)
+	require.Zero(t, expired)
+
+	tr.MarkExpired(id)
+	require.False(t, tr.MarkPending(id, 800))
+	require.Equal(t, api.ProofStatusUnknown, tr.Status(id), "an already confirmed admission follows the same rule")
+}
+
 func TestAdmissionCompletionIsBoundToPendingEntry(t *testing.T) {
 	c := &clock{now: time.Unix(1000, 0), ref: 100}
 	tr := newTracker(c, 10, time.Minute)
@@ -314,17 +345,34 @@ func TestAdmissionCompletionIsBoundToPendingEntry(t *testing.T) {
 }
 
 func TestDiscardDuringRetry(t *testing.T) {
-	for _, queued := range []uint64{0, 300} {
-		tr := New(Config{})
-		id := sid(1)
-		tr.MarkPending(id, 200)
-		_, finish := tr.BeginAdmission(id, 300)
-		tr.ResolveDiscard(id, 200, true)
-		finish(queued)
-		if queued == 0 {
-			require.Equal(t, api.ProofStatusExpired, tr.Status(id))
-		} else {
-			require.Equal(t, api.ProofStatusPending, tr.Status(id))
-		}
+	for _, tc := range []struct {
+		name             string
+		deadline, queued uint64
+		want             api.ProofStatus
+	}{
+		{"failed replacement", 300, 0, api.ProofStatusExpired},
+		{"discarded deadline", 200, 200, api.ProofStatusExpired},
+		{"successful replacement", 300, 300, api.ProofStatusPending},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := New(Config{})
+			id := sid(1)
+			tr.MarkPending(id, 200)
+			_, finish := tr.BeginAdmission(id, tc.deadline)
+			tr.ResolveDiscard(id, 200, true)
+			tr.ResolveDiscard(id, 200, true)
+			require.Equal(t, api.ProofStatusPending, tr.Status(id), "Store is still outstanding")
+			finish(tc.queued)
+			require.Equal(t, tc.want, tr.Status(id))
+		})
 	}
+}
+
+func TestDiscardOfOutstandingDeliveryWinsOverStoreCompletion(t *testing.T) {
+	tr := New(Config{})
+	id := sid(1)
+	_, finish := tr.BeginAdmission(id, 200)
+	tr.ResolveDiscard(id, 200, true)
+	finish(200)
+	require.Equal(t, api.ProofStatusExpired, tr.Status(id))
 }
