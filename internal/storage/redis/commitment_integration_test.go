@@ -1123,6 +1123,51 @@ func (suite *RedisTestSuite) TestPendingExhausted_ResetDuringActiveSweepIsNotLos
 	require.True(t, suite.storage.pendingExhausted.Load())
 }
 
+func (suite *RedisTestSuite) TestPendingSweepAllowsFreshReadsDespiteAnotherReset() {
+	ctx := suite.ctx
+	t := suite.T()
+	storage := suite.storage
+	old := []*models.CertificationRequest{createTestCommitment(), createTestCommitment()}
+	require.NoError(t, storage.StoreBatch(ctx, old))
+	initial, err := suite.client.XReadGroup(ctx, &redis.XReadGroupArgs{
+		Group: consumerGroup, Consumer: storage.consumerID,
+		Streams: []string{storage.streamName, ">"}, Count: 2,
+	}).Result()
+	require.NoError(t, err)
+	require.Len(t, initial[0].Messages, 2)
+
+	fresh := createTestCommitment()
+	require.NoError(t, storage.StoreBatch(ctx, []*models.CertificationRequest{fresh}))
+	storage.ResetPendingSweep()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	stream := make(chan *models.CertificationRequest)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = storage.StreamCertificationRequests(ctx, stream)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	receive := func() api.StateID {
+		t.Helper()
+		select {
+		case request := <-stream:
+			return request.StateID
+		case <-ctx.Done():
+			t.Fatal("timed out receiving a commitment")
+			return nil
+		}
+	}
+	require.Equal(t, old[0].StateID, receive())
+	// The second delivery blocks the first sweep until after this reset.
+	storage.ResetPendingSweep()
+	require.Equal(t, old[1].StateID, receive())
+	require.Equal(t, fresh.StateID, receive())
+}
+
 // TestPendingExhausted_ResetAfterDiscardingLocalBuffer covers the precollector
 // discard path: entries already delivered into the local channel are stale when
 // Redis PEL is about to become the replay source again.

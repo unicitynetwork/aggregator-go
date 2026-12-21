@@ -38,14 +38,17 @@ func (rm *RoundManager) startStatusRound(t *testing.T, number int64, ref uint64)
 
 func admit(rm *RoundManager, c *models.CertificationRequest, deadline uint64) bool {
 	c.EffectiveTimeout = deadline
-	return rm.MarkRequestAdmitted(c.StateID, deadline)
+	added, finish := rm.BeginRequestAdmission(c.StateID, deadline)
+	finish(deadline)
+	return added
 }
 
 func process(t *testing.T, rm *RoundManager, cs ...*models.CertificationRequest) {
 	rm.roundMutex.Lock()
-	defer rm.roundMutex.Unlock()
-	_, err := rm.processMiniBatch(context.Background(), cs)
+	dropped, err := rm.processMiniBatch(context.Background(), cs)
+	rm.roundMutex.Unlock()
 	require.NoError(t, err)
+	rm.resolveDroppedCommitments(context.Background(), dropped)
 }
 
 func TestProofStatus_AdmissionPendingThroughRoundThenCleared(t *testing.T) {
@@ -112,7 +115,7 @@ func TestProofStatus_ResubmittingAPendingRequestIsHarmless(t *testing.T) {
 	dropped, err := rm.processMiniBatch(context.Background(), []*models.CertificationRequest{c, &dup})
 	rm.roundMutex.Unlock()
 	require.NoError(t, err)
-	require.Len(t, dropped, 1, "the second copy is deduplicated and acked")
+	require.Len(t, dropped, 1, "the second copy is deduplicated")
 	require.Len(t, rm.currentRound.PendingLeaves, 1, "never a second leaf")
 	require.Len(t, rm.currentRound.PendingCommitments, 1)
 	require.Equal(t, api.ProofStatusPending, rm.ProofStatus(c.StateID), "the duplicate's drop did not clear the original's mark")
@@ -135,7 +138,9 @@ func TestProofStatus_ResubmittingAPendingRequestIsHarmless(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, dropped, 1)
 	require.Empty(t, rm.currentRound.PendingLeaves)
-	require.Zero(t, countPending(rm), "a copy of an already certified leaf leaves no admission mark behind")
+	// The production resolver clears this admission only after checking the stored
+	// finalized record. This test has committed the SMT in memory only.
+	require.Equal(t, api.ProofStatusPending, rm.ProofStatus(c.StateID))
 	rootAfter, err := rm.currentRound.Snapshot.RootHashRaw(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, rootBefore, rootAfter)

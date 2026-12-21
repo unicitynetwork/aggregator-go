@@ -394,44 +394,53 @@ func (bs *BlockStorage) SetStatus(ctx context.Context, blockNumber *api.BigInt, 
 // SetFinalizingWithCertificate marks a certified block as finalizing and
 // persists the UC before non-disk SMT node writes begin.
 func (bs *BlockStorage) SetFinalizingWithCertificate(ctx context.Context, block *models.Block) error {
-	if block == nil {
-		return errors.New("block is nil")
-	}
-	filter := bson.M{"index": bigIntToDecimal128(block.Index)}
-	update := certificateUpdate(block, bson.M{
-		"finalized": false,
-		"status":    models.FinalityStatusFinalizing,
-	})
-
-	result, err := bs.collection.UpdateOne(ctx, filter, update)
-	if err != nil {
-		return fmt.Errorf("failed to set block as finalizing with certificate: %w", err)
-	}
-	if result.MatchedCount == 0 {
-		return fmt.Errorf("block %s not found", block.Index.String())
-	}
-	return nil
+	return bs.setCertificate(ctx, block, models.FinalityStatusFinalizing)
 }
 
 // SetFinalizedWithCertificate marks a block finalized and persists the UC that
 // may have arrived after the proposed block was first stored.
 func (bs *BlockStorage) SetFinalizedWithCertificate(ctx context.Context, block *models.Block) error {
+	return bs.setCertificate(ctx, block, models.FinalityStatusFinalized)
+}
+
+// Disk finalization can skip the finalizing marker, so both transitions must
+// independently match the stored proposal and leave a finalized winner intact.
+func (bs *BlockStorage) setCertificate(ctx context.Context, block *models.Block, status string) error {
 	if block == nil {
 		return errors.New("block is nil")
 	}
-	indexDecimal := bigIntToDecimal128(block.Index)
-	filter := bson.M{"index": indexDecimal}
+	filter := bson.M{
+		"index":      bigIntToDecimal128(block.Index),
+		"rootHash":   block.RootHash.String(),
+		"proposalId": block.ProposalID,
+		"finalized":  false,
+		"status":     bson.M{"$ne": models.FinalityStatusAbandoned},
+	}
+	if block.ProposalID == "" {
+		filter["proposalId"] = bson.M{"$in": bson.A{"", nil}}
+	}
 	update := certificateUpdate(block, bson.M{
-		"finalized": true,
-		"status":    models.FinalityStatusFinalized,
+		"finalized": status == models.FinalityStatusFinalized,
+		"status":    status,
 	})
 
 	result, err := bs.collection.UpdateOne(ctx, filter, update)
 	if err != nil {
-		return fmt.Errorf("failed to set block as finalized with certificate: %w", err)
+		return fmt.Errorf("failed to set block as %s with certificate: %w", status, err)
 	}
-	if result.MatchedCount == 0 {
-		return fmt.Errorf("block %s not found", block.Index.String())
+	if result.MatchedCount != 0 {
+		return nil
+	}
+
+	// Another writer may have finalized this proposal since the caller read
+	// it. Preserve its certificate, view and finalized record visibility.
+	filter["finalized"] = true
+	err = bs.collection.FindOne(ctx, filter, options.FindOne().SetProjection(bson.M{"_id": 1})).Err()
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return fmt.Errorf("block %s missing or abandoned, or does not match the proposal", block.Index.String())
+	}
+	if err != nil {
+		return fmt.Errorf("failed to check whether block %s is already finalized: %w", block.Index.String(), err)
 	}
 	return nil
 }

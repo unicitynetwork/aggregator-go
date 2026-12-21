@@ -1214,7 +1214,7 @@ func TestStandalonePrecollectorGraceIncludesLateCommitment(t *testing.T) {
 
 	cp := newChildPrecollector(
 		rm.commitmentStream,
-		rm.commitmentQueue,
+		rm.resolveDroppedCommitments,
 		rm.logger,
 		rm.config.Processing.MaxCommitmentsPerRound,
 		rm.markProofsPending,
@@ -1318,7 +1318,7 @@ func TestStartNextRoundFromPrecollectorDiscardsFailedPrecollector(t *testing.T) 
 	stageErr := errors.New("stage boom")
 	cp := newChildPrecollector(
 		rm.commitmentStream,
-		rm.commitmentQueue,
+		rm.resolveDroppedCommitments,
 		rm.logger,
 		rm.config.Processing.MaxCommitmentsPerRound,
 		rm.markProofsPending,

@@ -53,7 +53,12 @@ type pendEntry struct {
 	// leaf accepted under a round's pinned reference time is being certified, however far the
 	// reference time has advanced since.
 	inRound bool
-	heapIdx int // position in the deadline heap, -1 when not a member
+	// A provisional mark belongs only to outstanding Store calls. Once any
+	// succeeds, a losing caller can no longer withdraw it.
+	provisional bool
+	retired     bool // the previous deadline was discarded while a replacement Store was outstanding
+	stores      int
+	heapIdx     int // position in the deadline heap, -1 when not a member
 }
 
 // deadlineHeap is an indexed min-heap of the queued (not yet pulled) requests with a finite
@@ -95,7 +100,7 @@ type Tracker struct {
 	pending  map[string]*pendEntry
 	deadline deadlineHeap
 
-	expired map[string]time.Time
+	expired map[string]*time.Time
 	ring    []expiredEntry // FIFO of expired insertions (may hold stale entries)
 	head    int
 
@@ -159,7 +164,7 @@ func New(cfg Config) *Tracker {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Tracker{cfg: cfg, pending: make(map[string]*pendEntry), expired: make(map[string]time.Time)}
+	return &Tracker{cfg: cfg, pending: make(map[string]*pendEntry), expired: make(map[string]*time.Time)}
 }
 
 func (t *Tracker) refTime() (uint64, bool) {
@@ -182,36 +187,108 @@ func (t *Tracker) SetReferenceTime(f func() uint64) {
 // pending; false also when the entry cap is reached (the request is then untracked).
 // An ID which was recently expired and is admitted again is pending again.
 func (t *Tracker) MarkPending(id api.StateID, deadline uint64) (added bool) {
+	key := id.String()
 	t.mu.Lock()
-	added, swept := t.markPendingLocked(id, deadline)
+	swept := t.sweepLocked()
+	e, added := t.pendingLocked(key, deadline)
+	if e != nil {
+		t.confirmLocked(e, deadline)
+		if added {
+			t.pushLocked(e)
+		}
+	} else if t.expired[key] != nil {
+		delete(t.expired, key)
+		t.gaugesLocked()
+	}
 	cb := t.notify
 	t.mu.Unlock()
 	fire(cb, swept > 0)
 	return added
 }
 
-func (t *Tracker) markPendingLocked(id api.StateID, deadline uint64) (added bool, swept int) {
+// BeginAdmission marks an ID before enqueueing. Call finish once with the
+// queued deadline, or zero on rejection. A retry leaves the original deadline
+// intact until Store succeeds. No tracker lock is held across queue I/O.
+func (t *Tracker) BeginAdmission(id api.StateID, deadline uint64) (bool, func(uint64)) {
 	key := id.String()
-	swept = t.sweepLocked()
-	delete(t.expired, key)
-	if e, ok := t.pending[key]; ok {
-		if deadline > e.deadline {
-			e.deadline = deadline
-			if e.heapIdx >= 0 {
-				heap.Fix(&t.deadline, e.heapIdx)
+	t.mu.Lock()
+	swept := t.sweepLocked()
+	e, added := t.pendingLocked(key, deadline)
+	var priorExpiry *time.Time
+	if e == nil {
+		// At capacity, remember only the observation that predates Store.
+		// Pointer identity distinguishes expiries even at the same clock tick.
+		priorExpiry = t.expired[key]
+	} else {
+		// Defer sweeping until Store resolves, even if the old deadline
+		// passes during a successful retry.
+		e.stores++
+		t.removeFromHeapLocked(e)
+	}
+	cb := t.notify
+	t.mu.Unlock()
+	fire(cb, swept > 0)
+
+	return added, func(queuedDeadline uint64) {
+		t.mu.Lock()
+		if e == nil {
+			if queuedDeadline != 0 && priorExpiry != nil && t.expired[key] == priorExpiry {
+				delete(t.expired, key)
+				t.gaugesLocked()
 			}
+			t.mu.Unlock()
+			return
 		}
-		return false, swept
+		// A round may have finalized the request, or a new entry replaced it.
+		if t.pending[key] != e {
+			t.mu.Unlock()
+			return
+		}
+		e.stores--
+		if queuedDeadline != 0 && !(e.retired && queuedDeadline == e.deadline) {
+			t.confirmLocked(e, queuedDeadline)
+		}
+		removed := e.stores == 0 && e.provisional
+		if removed {
+			t.deleteLocked(key)
+			t.gaugesLocked()
+		} else if e.stores == 0 {
+			t.pushLocked(e)
+		}
+		swept := t.sweepLocked()
+		cb := t.notify
+		t.mu.Unlock()
+		fire(cb, removed || swept > 0)
+	}
+}
+
+func (t *Tracker) pendingLocked(key string, deadline uint64) (*pendEntry, bool) {
+	if e := t.pending[key]; e != nil {
+		return e, false
 	}
 	if len(t.pending) >= t.cfg.MaxPending {
 		metrics.ProofStatusPendingRejected.Inc()
-		return false, swept
+		return nil, false
 	}
-	e := &pendEntry{id: key, deadline: deadline, heapIdx: -1}
+	e := &pendEntry{id: key, deadline: deadline, heapIdx: -1, provisional: true}
 	t.pending[key] = e
-	t.pushLocked(e)
 	t.gaugesLocked()
-	return true, swept
+	return e, true
+}
+
+func (t *Tracker) confirmLocked(e *pendEntry, deadline uint64) {
+	if e.provisional || deadline > e.deadline {
+		e.provisional = false
+		e.retired = false
+		e.deadline = deadline
+		if e.heapIdx >= 0 {
+			heap.Fix(&t.deadline, e.heapIdx)
+		}
+	}
+	if _, ok := t.expired[e.id]; ok {
+		delete(t.expired, e.id)
+		t.gaugesLocked()
+	}
 }
 
 // MarkInRound records that a round pulled the request (also for requests replayed from the
@@ -222,24 +299,20 @@ func (t *Tracker) MarkInRound(id api.StateID, deadline uint64) {
 	key := id.String()
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	e, ok := t.pending[key]
-	if !ok {
-		delete(t.expired, key)
-		if len(t.pending) >= t.cfg.MaxPending {
-			metrics.ProofStatusPendingRejected.Inc()
-			return
-		}
-		e = &pendEntry{id: key, deadline: deadline, heapIdx: -1}
-		t.pending[key] = e
+	e, _ := t.pendingLocked(key, deadline)
+	if e == nil {
+		return
+	}
+	if e.provisional {
+		t.confirmLocked(e, deadline)
 	}
 	e.inRound = true
 	t.removeFromHeapLocked(e)
-	t.gaugesLocked()
 }
 
 func (t *Tracker) pushLocked(e *pendEntry) {
-	if e.inRound || e.deadline == math.MaxUint64 {
-		return // never expires by deadline: not worth a heap node
+	if e.inRound || e.stores > 0 || e.deadline == math.MaxUint64 {
+		return
 	}
 	heap.Push(&t.deadline, e)
 }
@@ -347,6 +420,33 @@ func (t *Tracker) HeapLen() int {
 	return len(t.deadline)
 }
 
+// ResolveDiscard updates the hint for a retired delivery only if the tracker
+// still refers to its deadline. A newer admission may race the queue operation.
+func (t *Tracker) ResolveDiscard(id api.StateID, deadline uint64, expired bool) {
+	key := id.String()
+	t.mu.Lock()
+	entry := t.pending[key]
+	if entry != nil && (entry.deadline != deadline || entry.inRound || entry.retired) {
+		t.mu.Unlock()
+		return
+	}
+	// A replacement Store may already have succeeded but not yet returned.
+	// Retire the old deadline while keeping the outstanding admission visible.
+	if entry != nil && entry.stores > 0 && !entry.provisional {
+		entry.provisional = true
+		entry.retired = true
+	} else {
+		t.deleteLocked(key)
+	}
+	if expired {
+		t.addExpiredLocked(key, t.cfg.Now())
+	}
+	t.gaugesLocked()
+	cb := t.notify
+	t.mu.Unlock()
+	fire(cb, expired || entry != nil)
+}
+
 // MarkExpired records state IDs dropped because their effective timeout passed.
 func (t *Tracker) MarkExpired(ids ...api.StateID) {
 	if len(ids) == 0 {
@@ -369,7 +469,7 @@ func (t *Tracker) addExpiredLocked(key string, now time.Time) {
 	if _, ok := t.expired[key]; !ok {
 		t.ring = append(t.ring, expiredEntry{id: key, at: now})
 	}
-	t.expired[key] = now
+	t.expired[key] = &now
 	t.trimLocked(now)
 }
 
@@ -434,7 +534,7 @@ func (t *Tracker) statusLocked(key string) api.ProofStatus {
 		return api.ProofStatusPending
 	}
 	if at, ok := t.expired[key]; ok {
-		if t.cfg.Now().Sub(at) <= t.cfg.ExpiredTTL {
+		if t.cfg.Now().Sub(*at) <= t.cfg.ExpiredTTL {
 			return api.ProofStatusExpired
 		}
 		delete(t.expired, key)

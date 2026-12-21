@@ -55,7 +55,6 @@ type captureEnv struct {
 }
 
 func newCaptureEnv(t *testing.T, name string, mutate func(*models.Block) *models.Block) *captureEnv {
-	ctx := t.Context()
 	storage := testutil.SetupTestStorage(t, config.Config{Database: config.DatabaseConfig{
 		Database: name, ConnectTimeout: 30 * time.Second, ServerSelectionTimeout: 5 * time.Second,
 		SocketTimeout: 30 * time.Second, MaxPoolSize: 100, MinPoolSize: 5, MaxConnIdleTime: 5 * time.Minute,
@@ -68,17 +67,11 @@ func newCaptureEnv(t *testing.T, name string, mutate func(*models.Block) *models
 	pub := proofpub.New(catalog, backend, nil, log)
 	pub.SetSealVerifier(prooftest.New(t, 2, 1, prooftest.Hash("x"), 80).Verifier())
 
-	root := createBlock(t, storage, 1)
+	root := createProposedBlock(t, storage, 1)
 	f := prooftest.New(t, 2, 1, root, 81)
 	uc, err := types.Cbor.Marshal(f.UC)
 	require.NoError(t, err)
-	block, err := storage.BlockStorage().GetByNumber(ctx, api.NewBigIntFromUint64(1))
-	require.NoError(t, err)
-	block.UnicityCertificate = api.NewHexBytes(uc)
-	block.PartitionView = api.NewHexBytes(f.Raw)
-	require.NoError(t, storage.BlockStorage().(interface {
-		SetFinalizedWithCertificate(context.Context, *models.Block) error
-	}).SetFinalizedWithCertificate(ctx, block))
+	certifyBlock(t, storage, 1, uc, f.Raw)
 
 	syncer := NewBlockSyncer(log, &mockLeaderSelector{}, &replayStorage{Storage: storage,
 		blocks: &replayBlocks{BlockStorage: storage.BlockStorage(), mutate: mutate}},

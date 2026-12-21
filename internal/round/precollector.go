@@ -13,7 +13,6 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/metrics"
 	"github.com/unicitynetwork/aggregator-go/internal/models"
 	smtbackend "github.com/unicitynetwork/aggregator-go/internal/smt/backend"
-	"github.com/unicitynetwork/aggregator-go/internal/storage/interfaces"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
@@ -60,7 +59,7 @@ type precollectorPrepareOutcome struct {
 
 type childPrecollector struct {
 	commitmentStream <-chan *models.CertificationRequest
-	commitmentQueue  interfaces.CommitmentQueue
+	resolveDropped   func(context.Context, []commitmentDrop)
 	logger           *logger.Logger
 	maxPerRound      int
 	markProofPending func([]*models.CertificationRequest)
@@ -77,7 +76,7 @@ type childPrecollector struct {
 
 func newChildPrecollector(
 	stream <-chan *models.CertificationRequest,
-	queue interfaces.CommitmentQueue,
+	resolveDropped func(context.Context, []commitmentDrop),
 	log *logger.Logger,
 	maxPerRound int,
 	markProofPending func([]*models.CertificationRequest),
@@ -93,7 +92,7 @@ func newChildPrecollector(
 	}
 	return &childPrecollector{
 		commitmentStream: stream,
-		commitmentQueue:  queue,
+		resolveDropped:   resolveDropped,
 		logger:           log,
 		maxPerRound:      maxPerRound,
 		markProofPending: markProofPending,
@@ -168,10 +167,11 @@ func (cp *childPrecollector) run(ctx context.Context, snapshot smtbackend.Snapsh
 
 		var added []*models.CertificationRequest
 		var addedLeaves []smtbackend.LeafInput
+		var drops []commitmentDrop
 		if len(rawCommitments) > 0 {
 			start := time.Now()
 			var err error
-			added, addedLeaves, err = cp.addBatch(ctx, snapshot, rawCommitments, referenceTime)
+			added, addedLeaves, drops, err = cp.addBatch(ctx, snapshot, rawCommitments, referenceTime)
 			elapsed := time.Since(start)
 			outcome.stats.flushCalls = 1
 			outcome.stats.flushAdded = len(added)
@@ -202,6 +202,9 @@ func (cp *childPrecollector) run(ctx context.Context, snapshot smtbackend.Snapsh
 
 		if cp.markProofPending != nil {
 			cp.markProofPending(added)
+		}
+		if cp.resolveDropped != nil {
+			cp.resolveDropped(ctx, drops)
 		}
 
 		forkStart := time.Now()
@@ -332,14 +335,14 @@ func (cp *childPrecollector) addBatch(
 	snapshot smtbackend.Snapshot,
 	commitments []*models.CertificationRequest,
 	referenceTime uint64,
-) ([]*models.CertificationRequest, []smtbackend.LeafInput, error) {
+) ([]*models.CertificationRequest, []smtbackend.LeafInput, []commitmentDrop, error) {
 	if len(commitments) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 
 	leavesToAdd := make([]smtbackend.LeafInput, 0, len(commitments))
 	valid := make([]*models.CertificationRequest, 0, len(commitments))
-	expired := make([]interfaces.CertificationRequestAck, 0)
+	var expired []commitmentDrop
 
 	for _, c := range commitments {
 		leaf, err := materializeCommitmentLeaf(c, referenceTime)
@@ -352,10 +355,7 @@ func (cp *childPrecollector) addBatch(
 					"effectiveTimeout", c.EffectiveTimeout,
 					"referenceTime", referenceTime)
 				metrics.CommitmentsDroppedExpired.Inc()
-				expired = append(expired, interfaces.CertificationRequestAck{
-					StateID:  c.StateID,
-					StreamID: c.StreamID,
-				})
+				expired = append(expired, commitmentDrop{request: c, expired: true})
 				continue
 			}
 			cp.logger.WithContext(ctx).Error("Failed to create leaf input",
@@ -366,19 +366,16 @@ func (cp *childPrecollector) addBatch(
 		valid = append(valid, c)
 	}
 
-	ackDroppedCommitments(ctx, cp.logger, cp.commitmentQueue, expired)
-
 	if len(leavesToAdd) == 0 {
-		return nil, nil, nil
+		return nil, nil, expired, nil
 	}
 
 	added, addedLeaves, dropped, err := addCommitmentLeaves(ctx, cp.logger, snapshot, leavesToAdd, valid)
 	if err != nil {
 		cp.logger.WithContext(ctx).Error("Failed to add precollector leaves", "error", err.Error())
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	ackDroppedCommitments(ctx, cp.logger, cp.commitmentQueue, dropped)
-	return added, addedLeaves, nil
+	return added, addedLeaves, append(expired, dropped...), nil
 }
 
 func (cp *childPrecollector) setStopErr(err error) {

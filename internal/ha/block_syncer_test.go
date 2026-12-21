@@ -230,6 +230,32 @@ func TestBlockSyncerSyncGateHonorsContextCancellation(t *testing.T) {
 }
 
 func createBlock(t *testing.T, storage *mongodb.Storage, blockNum int64) api.HexBytes {
+	return storeTestBlock(t, storage, blockNum, true)
+}
+
+// createProposedBlock stores block blockNum as the round manager does before
+// certification: unfinalized and without a certificate. Finish it with certifyBlock.
+func createProposedBlock(t *testing.T, storage *mongodb.Storage, blockNum int64) api.HexBytes {
+	return storeTestBlock(t, storage, blockNum, false)
+}
+
+// certifyBlock finalizes the proposed block blockNum with uc and its partition
+// view, as the round manager does once the certificate arrives.
+func certifyBlock(t *testing.T, storage *mongodb.Storage, blockNum int64, uc, view []byte) {
+	ctx := t.Context()
+	blocks := storage.BlockStorage().(interface {
+		GetByNumberAnyFinalization(context.Context, *api.BigInt) (*models.Block, error)
+		SetFinalizedWithCertificate(context.Context, *models.Block) error
+	})
+	block, err := blocks.GetByNumberAnyFinalization(ctx, api.NewBigInt(big.NewInt(blockNum)))
+	require.NoError(t, err)
+	require.NotNil(t, block)
+	block.UnicityCertificate = api.NewHexBytes(uc)
+	block.PartitionView = api.NewHexBytes(view)
+	require.NoError(t, blocks.SetFinalizedWithCertificate(ctx, block))
+}
+
+func storeTestBlock(t *testing.T, storage *mongodb.Storage, blockNum int64, finalized bool) api.HexBytes {
 	ctx := t.Context()
 	blockNumber := api.NewBigInt(big.NewInt(blockNum))
 	testCommitments := []*models.CertificationRequest{
@@ -277,7 +303,10 @@ func createBlock(t *testing.T, storage *mongodb.Storage, blockNum int64) api.Hex
 
 	// persist block
 	block := models.NewBlock(blockNumber, "unicity", 0, "1.0", "mainnet", rootHash, nil, nil, 1755000000)
-	block.Finalized = true // Mark as finalized so GetLatestNumber finds it
+	block.Finalized = finalized // a finalized block is what GetLatestNumber finds
+	if !finalized {
+		block.Status = models.FinalityStatusProposed
+	}
 	block.ProposalID = proposalID
 	err = storage.BlockStorage().Store(ctx, block)
 	require.NoError(t, err)
@@ -715,17 +744,11 @@ func TestBlockSyncerPublishesFinalStateOfRun(t *testing.T) {
 	syncer := NewBlockSyncer(log, &mockLeaderSelector{}, storage, backend, 0, time.Second, state.NewSyncStateTracker())
 	syncer.SetViewPublisher(pub)
 
-	root := createBlock(t, storage, 1)
+	root := createProposedBlock(t, storage, 1)
 	f := prooftest.New(t, 2, 1, root, 81)
 	uc, err := types.Cbor.Marshal(f.UC)
 	require.NoError(t, err)
-	block, err := storage.BlockStorage().GetByNumber(ctx, api.NewBigIntFromUint64(1))
-	require.NoError(t, err)
-	block.UnicityCertificate = api.NewHexBytes(uc)
-	block.PartitionView = api.NewHexBytes(f.Raw)
-	require.NoError(t, storage.BlockStorage().(interface {
-		SetFinalizedWithCertificate(context.Context, *models.Block) error
-	}).SetFinalizedWithCertificate(ctx, block))
+	certifyBlock(t, storage, 1, uc, f.Raw)
 
 	_, err = catalog.AcquireLatest(ctx)
 	require.ErrorIs(t, err, proofview.ErrNoFinalizedView, "nothing published before the replay")

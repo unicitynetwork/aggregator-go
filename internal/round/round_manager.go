@@ -137,6 +137,7 @@ type RoundManager struct {
 
 	proofCacheMu          sync.RWMutex
 	proofPending          map[string]struct{}
+	pendingStreamIDs      map[string]map[string]struct{}
 	latestProofReadyBlock *models.Block
 
 	// testHookBeforeProofViewPublish runs between disk finalization in storage and the proof-view
@@ -543,6 +544,7 @@ func (rm *RoundManager) clearProofPending() {
 	rm.proofCacheMu.Lock()
 	defer rm.proofCacheMu.Unlock()
 	rm.proofPending = make(map[string]struct{})
+	rm.pendingStreamIDs = nil
 	rm.statusTracker.ReturnAllToQueue()
 }
 
@@ -556,6 +558,7 @@ func (rm *RoundManager) clearProofsPending(commitments []*models.CertificationRe
 	for _, commitment := range commitments {
 		if commitment != nil {
 			delete(rm.proofPending, commitment.StateID.String())
+			delete(rm.pendingStreamIDs, commitment.StateID.String())
 			rm.statusTracker.ReturnToQueue(commitment.StateID) // back in the queue, swept by deadline again
 		}
 	}
@@ -942,7 +945,7 @@ func (rm *RoundManager) processRound(ctx context.Context, round *Round) error {
 			select {
 			case commitment := <-rm.commitmentStream:
 				round.Commitments = append(round.Commitments, commitment)
-				var dropped []interfaces.CertificationRequestAck
+				var dropped []commitmentDrop
 				if len(round.Commitments)%miniBatchSize == 0 {
 					batch := round.Commitments[len(round.Commitments)-miniBatchSize:]
 					var err error
@@ -963,7 +966,7 @@ func (rm *RoundManager) processRound(ctx context.Context, round *Round) error {
 					}
 				}
 				rm.roundMutex.Unlock()
-				ackDroppedCommitments(ctx, rm.logger, rm.commitmentQueue, dropped)
+				rm.resolveDroppedCommitments(ctx, dropped)
 			case <-ctx.Done():
 				rm.roundMutex.Unlock()
 				return ctx.Err()
@@ -979,7 +982,7 @@ func (rm *RoundManager) processRound(ctx context.Context, round *Round) error {
 			return nil
 		}
 		remaining := len(round.Commitments) % miniBatchSize
-		var dropped []interfaces.CertificationRequestAck
+		var dropped []commitmentDrop
 		if remaining > 0 {
 			batch := round.Commitments[len(round.Commitments)-remaining:]
 			var err error
@@ -1001,7 +1004,7 @@ func (rm *RoundManager) processRound(ctx context.Context, round *Round) error {
 		}
 		collectedCount = len(round.Commitments)
 		rm.roundMutex.Unlock()
-		ackDroppedCommitments(ctx, rm.logger, rm.commitmentQueue, dropped)
+		rm.resolveDroppedCommitments(ctx, dropped)
 		if flushCalls > 0 {
 			rm.logger.WithContext(ctx).Debug("Round collection flush",
 				"roundNumber", roundNumber.String(),
@@ -1660,7 +1663,7 @@ func (rm *RoundManager) startPrecollectorLocked(ctx context.Context, base smtbac
 func (rm *RoundManager) newActivePrecollector(blockNumber *api.BigInt) *childPrecollector {
 	cp := newChildPrecollector(
 		rm.commitmentStream,
-		rm.commitmentQueue,
+		rm.resolveDroppedCommitments,
 		rm.logger,
 		rm.config.Processing.MaxCommitmentsPerRound,
 		rm.markProofsPending,
@@ -2023,16 +2026,9 @@ func commitmentDeadline(c *models.CertificationRequest) uint64 {
 	return math.MaxUint64
 }
 
-// MarkRequestAdmitted marks an accepted request pending at admission, closing the
-// queued-but-not-in-a-round window of the status hints. Idempotent: resubmitting the same
-// request while it is pending changes nothing.
-func (rm *RoundManager) MarkRequestAdmitted(stateID api.StateID, deadline uint64) bool {
-	return rm.statusTracker.MarkPending(stateID, deadline)
-}
-
-// ClearRequestAdmitted removes the admission mark of a request which could not be queued.
-func (rm *RoundManager) ClearRequestAdmitted(stateID api.StateID) {
-	rm.statusTracker.ClearPending(stateID)
+// BeginRequestAdmission tracks a submission across the queue write.
+func (rm *RoundManager) BeginRequestAdmission(stateID api.StateID, deadline uint64) (bool, func(uint64)) {
+	return rm.statusTracker.BeginAdmission(stateID, deadline)
 }
 
 // ProofStatus is the unauthenticated hint for a state ID without a proof: pending,
@@ -2042,10 +2038,8 @@ func (rm *RoundManager) ProofStatus(stateID api.StateID) api.ProofStatus {
 	return rm.statusTracker.Status(stateID)
 }
 
-// clearStaleAdmissionMarks removes the admission marks of requests a round dropped as
-// duplicates or rejected leaves, unless the original is in a round (then its mark stays: it is
-// the same state, still being certified). A copy of an already certified leaf must not leave a
-// mark behind which nothing would clear.
+// clearStaleAdmissionMarks clears hints for copies of finalized states, without
+// racing with another round's in-flight marks.
 func (rm *RoundManager) clearStaleAdmissionMarks(dropped []interfaces.CertificationRequestAck) {
 	if len(dropped) == 0 {
 		return
