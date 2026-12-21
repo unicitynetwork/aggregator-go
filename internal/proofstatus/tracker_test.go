@@ -286,3 +286,45 @@ func TestPendingEntryCap(t *testing.T) {
 	tr.ClearFinalized(sid(0))
 	require.True(t, tr.MarkPending(sid(149), 1<<40), "room again once entries leave")
 }
+
+func TestAdmissionCompletionIsBoundToPendingEntry(t *testing.T) {
+	c := &clock{now: time.Unix(1000, 0), ref: 100}
+	tr := newTracker(c, 10, time.Minute)
+	id := sid(1)
+	_, rejected := tr.BeginAdmission(id, 300)
+	_, accepted := tr.BeginAdmission(id, 200)
+	require.Equal(t, api.ProofStatusPending, tr.Status(id))
+	rejected(0)
+	require.Equal(t, api.ProofStatusPending, tr.Status(id))
+	accepted(200)
+	c.advance(time.Second, 200)
+	require.Equal(t, api.ProofStatusExpired, tr.Status(id), "only the successful copy sets the deadline")
+
+	_, late := tr.BeginAdmission(id, 400)
+	tr.ClearFinalized(id)
+	late(400)
+	require.Equal(t, api.ProofStatusUnknown, tr.Status(id), "Store returned after publication")
+
+	_, stale := tr.BeginAdmission(id, 500)
+	tr.Reset()
+	tr.MarkPending(id, 300)
+	stale(500)
+	c.advance(time.Second, 300)
+	require.Equal(t, api.ProofStatusExpired, tr.Status(id), "the previous admission cannot renew a new entry")
+}
+
+func TestDiscardDuringRetry(t *testing.T) {
+	for _, queued := range []uint64{0, 300} {
+		tr := New(Config{})
+		id := sid(1)
+		tr.MarkPending(id, 200)
+		_, finish := tr.BeginAdmission(id, 300)
+		tr.ResolveDiscard(id, 200, true)
+		finish(queued)
+		if queued == 0 {
+			require.Equal(t, api.ProofStatusExpired, tr.Status(id))
+		} else {
+			require.Equal(t, api.ProofStatusPending, tr.Status(id))
+		}
+	}
+}

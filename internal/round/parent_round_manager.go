@@ -482,11 +482,10 @@ func (prm *ParentRoundManager) FinalizationReadLock() func() {
 	return func() {}
 }
 
-// MarkRequestAdmitted implements Manager (parent aggregation keeps no status hints).
-func (prm *ParentRoundManager) MarkRequestAdmitted(api.StateID, uint64) bool { return false }
-
-// ClearRequestAdmitted implements Manager.
-func (prm *ParentRoundManager) ClearRequestAdmitted(api.StateID) {}
+// Parent aggregation keeps no status hints.
+func (prm *ParentRoundManager) BeginRequestAdmission(api.StateID, uint64) (bool, func(uint64)) {
+	return false, func(uint64) {}
+}
 
 // ProofStatus implements Manager: parent mode has no per-state pending knowledge.
 func (prm *ParentRoundManager) ProofStatus(api.StateID) api.ProofStatus {

@@ -38,7 +38,9 @@ func (rm *RoundManager) startStatusRound(t *testing.T, number int64, ref uint64)
 
 func admit(rm *RoundManager, c *models.CertificationRequest, deadline uint64) bool {
 	c.EffectiveTimeout = deadline
-	return rm.MarkRequestAdmitted(c.StateID, deadline)
+	added, finish := rm.BeginRequestAdmission(c.StateID, deadline)
+	finish(deadline)
+	return added
 }
 
 func process(t *testing.T, rm *RoundManager, cs ...*models.CertificationRequest) {

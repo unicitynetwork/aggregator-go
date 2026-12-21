@@ -504,7 +504,8 @@ func (cs *CommitmentStorage) MarkProcessed(ctx context.Context, entries []interf
 		}
 		streamIDs[i] = entry.StreamID
 	}
-	return cs.acknowledge(ctx, streamIDs)
+	_, err := cs.acknowledge(ctx, streamIDs)
+	return err
 }
 
 // Discard retires the exact stream entries for terminally rejected requests.
@@ -516,15 +517,15 @@ func (cs *CommitmentStorage) Discard(ctx context.Context, requests []*models.Cer
 		}
 		streamIDs[i] = request.StreamID
 	}
-	if err := cs.acknowledge(ctx, streamIDs); err != nil {
-		return nil, err
-	}
-	return requests, nil
+	confirmed, err := cs.acknowledge(ctx, streamIDs)
+	return requests[:confirmed], err
 }
 
-func (cs *CommitmentStorage) acknowledge(ctx context.Context, streamIDs []string) error {
+// acknowledge returns the length of the prefix covered by successful XACKs.
+// A repeated ID may already be out of the pending list, so count IDs, not the Redis reply.
+func (cs *CommitmentStorage) acknowledge(ctx context.Context, streamIDs []string) (int, error) {
 	if len(streamIDs) == 0 {
-		return nil
+		return 0, nil
 	}
 	startTime := time.Now()
 
@@ -542,7 +543,7 @@ func (cs *CommitmentStorage) acknowledge(ctx context.Context, streamIDs []string
 		batch := streamIDs[start:end]
 		ackStart := time.Now()
 		if err := cs.client.XAck(ctx, cs.streamName, consumerGroup, batch...).Err(); err != nil {
-			return fmt.Errorf("failed to acknowledge entries by stream ID: %w", err)
+			return start, fmt.Errorf("failed to acknowledge entries by stream ID: %w", err)
 		}
 		ackDuration := time.Since(ackStart)
 		metrics.RedisCommitmentQueueOperationDuration.WithLabelValues("xack").Observe(ackDuration.Seconds())
@@ -552,22 +553,15 @@ func (cs *CommitmentStorage) acknowledge(ctx context.Context, streamIDs []string
 				"count", len(batch),
 				"duration", ackDuration.String())
 		}
-	}
-
-	if cs.batchConfig.DeleteAfterAck {
-		for start := 0; start < len(streamIDs); start += ackBatchSize {
-			end := start + ackBatchSize
-			if end > len(streamIDs) {
-				end = len(streamIDs)
-			}
-			cs.enqueueDeleteAckedEntries(ctx, streamIDs[start:end])
+		if cs.batchConfig.DeleteAfterAck {
+			cs.enqueueDeleteAckedEntries(ctx, batch)
 		}
 	}
 
 	duration := time.Since(startTime)
 	metrics.RedisCommitmentQueueOperationDuration.WithLabelValues("mark_processed").Observe(duration.Seconds())
 
-	return nil
+	return len(streamIDs), nil
 }
 
 func (cs *CommitmentStorage) enqueueDeleteAckedEntries(ctx context.Context, streamIDs []string) {

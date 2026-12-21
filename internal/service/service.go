@@ -287,23 +287,18 @@ func (as *AggregatorService) CertificationRequest(ctx context.Context, req *api.
 		}
 	}
 
-	// Mark the state ID pending at admission (before queueing, so a round cannot finalize
-	// it before the mark exists), idempotently: resubmitting a still-pending request only
-	// reaches the queue again, where the leaf deduplication drops the second copy. A
-	// request that could not be queued must not stay marked, but only a mark made here is
-	// removed, never the original's. A duplicate key keeps the mark only while the existing row
-	// is still unprocessed (a concurrent copy queued it); a row a round already processed, and
-	// not yet deleted, queues nothing, so an expired request resubmitted over it must not stay
-	// pending. A store the caller abandoned after the handoff may still complete and keeps it.
-	newlyMarked := as.roundManager.MarkRequestAdmitted(req.StateID, effectiveTimeout)
-
-	// Store certificationRequest
+	// Mark before enqueue so a fast round cannot finalize before the mark exists.
+	// Only a successful Store can extend an existing pending deadline.
+	newlyMarked, finish := as.roundManager.BeginRequestAdmission(req.StateID, effectiveTimeout)
 	if err := as.commitmentQueue.Store(ctx, certificationRequest); err != nil {
-		if newlyMarked && !as.requestStillQueued(ctx, req.StateID, err) {
-			as.roundManager.ClearRequestAdmitted(req.StateID)
+		var queuedDeadline uint64
+		if newlyMarked {
+			queuedDeadline = as.queuedDeadline(ctx, req.StateID, effectiveTimeout, err)
 		}
+		finish(queuedDeadline)
 		return nil, fmt.Errorf("failed to store certificationRequest: %w", err)
 	}
+	finish(effectiveTimeout)
 
 	// Counted here rather than at assignment: expired, duplicate and
 	// failed-to-store requests are never admitted, and counting them would
@@ -315,14 +310,14 @@ func (as *AggregatorService) CertificationRequest(ctx context.Context, req *api.
 	return &api.CertificationResponse{Status: "SUCCESS"}, nil
 }
 
-// requestStillQueued reports whether a failed Store leaves the request queued (or about to be),
-// so that the pending mark made for it is still true.
-func (as *AggregatorService) requestStillQueued(ctx context.Context, stateID api.StateID, storeErr error) bool {
+// queuedDeadline reconciles a new mark when Store failed. A duplicate may
+// already be queued with an earlier service-assigned deadline.
+func (as *AggregatorService) queuedDeadline(ctx context.Context, stateID api.StateID, deadline uint64, storeErr error) uint64 {
 	if errors.Is(storeErr, interfaces.ErrStoreInFlight) {
-		return true
+		return deadline
 	}
 	if !errors.Is(storeErr, interfaces.ErrDuplicateKey) {
-		return false
+		return 0
 	}
 	// The caller's ctx may be the reason the store failed; the lookup must not depend on it.
 	lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -332,9 +327,19 @@ func (as *AggregatorService) requestStillQueued(ctx context.Context, stateID api
 		// Unknown: keep the mark, which expires with the request's deadline.
 		as.logger.WithContext(ctx).Warn("Could not check the queued duplicate, keeping the pending mark",
 			"stateId", stateID, "error", err.Error())
-		return true
+		return deadline
 	}
-	return existing != nil && existing.ProcessedAt == nil
+	if existing == nil || existing.ProcessedAt != nil {
+		return 0
+	}
+	if existing.EffectiveTimeout != 0 {
+		return existing.EffectiveTimeout
+	}
+	// Legacy rows may only have a signed deadline.
+	if existing.CertificationData.ExpiresAt != nil {
+		return *existing.CertificationData.ExpiresAt
+	}
+	return deadline
 }
 
 // RecordBlockNumber returns the number of the block whose records include stateID: the block

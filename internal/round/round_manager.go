@@ -2026,16 +2026,9 @@ func commitmentDeadline(c *models.CertificationRequest) uint64 {
 	return math.MaxUint64
 }
 
-// MarkRequestAdmitted marks an accepted request pending at admission, closing the
-// queued-but-not-in-a-round window of the status hints. Idempotent: resubmitting the same
-// request while it is pending changes nothing.
-func (rm *RoundManager) MarkRequestAdmitted(stateID api.StateID, deadline uint64) bool {
-	return rm.statusTracker.MarkPending(stateID, deadline)
-}
-
-// ClearRequestAdmitted removes the admission mark of a request which could not be queued.
-func (rm *RoundManager) ClearRequestAdmitted(stateID api.StateID) {
-	rm.statusTracker.ClearPending(stateID)
+// BeginRequestAdmission tracks a submission across the queue write.
+func (rm *RoundManager) BeginRequestAdmission(stateID api.StateID, deadline uint64) (bool, func(uint64)) {
+	return rm.statusTracker.BeginAdmission(stateID, deadline)
 }
 
 // ProofStatus is the unauthenticated hint for a state ID without a proof: pending,

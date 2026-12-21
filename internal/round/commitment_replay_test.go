@@ -195,7 +195,7 @@ func TestMongoExactRetryReopensLegacyProcessedCommitment(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, pending, 1)
 	rm.startStatusRound(t, 2, 1001)
-	require.True(t, rm.MarkRequestAdmitted(legacy.StateID, changed.EffectiveTimeout))
+	require.True(t, admit(rm, &changed, changed.EffectiveTimeout))
 	drops, err := rm.processMiniBatch(ctx, pending)
 	require.NoError(t, err)
 	require.Empty(t, rm.currentRound.PendingCommitments)
@@ -290,7 +290,7 @@ func TestMongoStaleDropKeepsRenewedRequestPending(t *testing.T) {
 	require.NoError(t, queue.MarkProcessed(ctx, []interfaces.CertificationRequestAck{{StateID: request.StateID}}))
 	request.EffectiveTimeout = 9000
 	require.NoError(t, queue.Store(ctx, request))
-	require.True(t, rm.MarkRequestAdmitted(request.StateID, request.EffectiveTimeout))
+	require.True(t, admit(rm, request, request.EffectiveTimeout))
 	rm.resolveDroppedCommitments(ctx, drops)
 
 	require.Equal(t, api.ProofStatusPending, rm.ProofStatus(request.StateID))

@@ -1114,10 +1114,9 @@ func (s *stubRoundManager) tracker() *proofstatus.Tracker {
 	return s.status
 }
 
-func (s *stubRoundManager) MarkRequestAdmitted(id api.StateID, deadline uint64) bool {
-	return s.tracker().MarkPending(id, deadline)
+func (s *stubRoundManager) BeginRequestAdmission(id api.StateID, deadline uint64) (bool, func(uint64)) {
+	return s.tracker().BeginAdmission(id, deadline)
 }
-func (s *stubRoundManager) ClearRequestAdmitted(id api.StateID) { s.tracker().ClearPending(id) }
 func (s *stubRoundManager) ProofStatus(id api.StateID) api.ProofStatus {
 	return s.tracker().Status(id)
 }
@@ -1467,6 +1466,7 @@ func (q *firstStoreRaceQueue) Store(ctx context.Context, r *models.Certification
 func TestCertificationRequestKeepsPendingMarkWhenAnotherCopyIsQueued(t *testing.T) {
 	for name, storeErr := range map[string]error{
 		"duplicate key":       fmt.Errorf("failed to store commitment: %w", interfaces.ErrDuplicateKey),
+		"failed insert":       fmt.Errorf("store failed"),
 		"caller gave up late": fmt.Errorf("%w: %w", interfaces.ErrStoreInFlight, context.Canceled),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1497,6 +1497,71 @@ func TestCertificationRequestKeepsPendingMarkWhenAnotherCopyIsQueued(t *testing.
 
 			require.Len(t, queue.stored, 1)
 			require.Equal(t, api.ProofStatusPending, rm.ProofStatus(req.StateID), "the request is queued, the hint must stay pending")
+		})
+	}
+}
+
+func TestMongoRetryUsesAdmittedDeadline(t *testing.T) {
+	ctx := t.Context()
+	storage := testutil.SetupTestStorage(t, config.Config{Database: config.DatabaseConfig{ConnectTimeout: 30 * time.Second}})
+	queue := storage.CommitmentQueue()
+	log, err := logger.New("error", "text", "stdout", false)
+	require.NoError(t, err)
+	shardingCfg := config.ShardingConfig{Mode: config.ShardingModeBFTShard}
+	rm := &stubRoundManager{}
+	rm.tracker().SetReferenceTime(rm.CurrentReferenceTime)
+	service := &AggregatorService{
+		config: &config.Config{Processing: config.ProcessingConfig{
+			SkipDuplicateCheck: true, DefaultRequestTTL: 100 * time.Second,
+		}, Sharding: shardingCfg},
+		logger: log, commitmentQueue: queue, roundManager: rm,
+		certificationRequestValidator: signing.NewCertificationRequestValidator(shardingCfg, bfttypes.ShardID{}),
+	}
+
+	for _, reopen := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reopen=%t", reopen), func(t *testing.T) {
+			req := createTestCertificationRequests(t, 1)[0]
+			req.CertificationData.ExpiresAt = nil
+			rm.referenceTime = 1000
+			resp, err := service.CertificationRequest(ctx, req)
+			require.NoError(t, err)
+			require.Equal(t, "SUCCESS", resp.Status)
+			original, err := queue.GetByStateID(ctx, req.StateID)
+			require.NoError(t, err)
+			require.NotNil(t, original)
+			require.Equal(t, uint64(1100), original.EffectiveTimeout)
+			if reopen {
+				require.NoError(t, queue.MarkProcessed(ctx, []interfaces.CertificationRequestAck{{StateID: req.StateID}}))
+			}
+
+			rm.referenceTime = 1050
+			resp, err = service.CertificationRequest(ctx, req)
+			if reopen {
+				require.NoError(t, err)
+				require.Equal(t, "SUCCESS", resp.Status)
+			} else {
+				require.ErrorIs(t, err, interfaces.ErrDuplicateKey)
+			}
+			require.Equal(t, api.ProofStatusPending, rm.ProofStatus(req.StateID))
+			rm.referenceTime = 1100
+			retired, err := queue.Discard(ctx, []*models.CertificationRequest{original})
+			require.NoError(t, err)
+			for _, row := range retired {
+				rm.tracker().ResolveDiscard(row.StateID, row.EffectiveTimeout, true)
+			}
+			row, err := queue.GetByStateID(ctx, req.StateID)
+			require.NoError(t, err)
+			if reopen {
+				require.Empty(t, retired)
+				require.NotNil(t, row)
+				require.Equal(t, uint64(1150), row.EffectiveTimeout)
+				require.Equal(t, api.ProofStatusPending, rm.ProofStatus(req.StateID))
+				rm.referenceTime = 1150
+			} else {
+				require.Len(t, retired, 1)
+				require.Nil(t, row)
+			}
+			require.Equal(t, api.ProofStatusExpired, rm.ProofStatus(req.StateID))
 		})
 	}
 }
