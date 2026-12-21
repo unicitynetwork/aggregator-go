@@ -1564,6 +1564,30 @@ func TestMongoRetryUsesAdmittedDeadline(t *testing.T) {
 			require.Equal(t, api.ProofStatusExpired, rm.ProofStatus(req.StateID))
 		})
 	}
+
+	t.Run("legacy row without a deadline", func(t *testing.T) {
+		req := createTestCertificationRequests(t, 1)[0]
+		req.CertificationData.ExpiresAt = nil
+		data := req.CertificationData
+		legacy := models.NewCertificationRequest(req.StateID, models.CertificationData{
+			OwnerPredicate: data.OwnerPredicate, SourceStateHash: data.SourceStateHash,
+			TransactionHash: data.TransactionHash, Witness: data.Witness,
+		})
+		require.NoError(t, queue.Store(ctx, legacy))
+		rm.referenceTime = 1000
+		_, err := service.CertificationRequest(ctx, req)
+		require.ErrorIs(t, err, interfaces.ErrDuplicateKey)
+		require.Equal(t, api.ProofStatusPending, rm.ProofStatus(req.StateID))
+
+		rm.referenceTime = 1100 // only the refused submission would have expired
+		row, err := queue.GetByStateID(ctx, req.StateID)
+		require.NoError(t, err)
+		require.NotNil(t, row)
+		require.Nil(t, row.ProcessedAt)
+		require.Zero(t, row.EffectiveTimeout)
+		require.Nil(t, row.CertificationData.ExpiresAt)
+		require.Equal(t, api.ProofStatusPending, rm.ProofStatus(req.StateID))
+	})
 }
 
 // A duplicate key over a row a round already processed (and not yet deleted) queues nothing: an

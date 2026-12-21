@@ -339,7 +339,9 @@ func (as *AggregatorService) queuedDeadline(ctx context.Context, stateID api.Sta
 	if existing.CertificationData.ExpiresAt != nil {
 		return *existing.CertificationData.ExpiresAt
 	}
-	return deadline
+	// As in round.commitmentDeadline, a queued request without a deadline
+	// never expires. The rejected duplicate's TTL belongs only to that attempt.
+	return math.MaxUint64
 }
 
 // RecordBlockNumber returns the number of the block whose records include stateID: the block
