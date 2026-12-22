@@ -447,7 +447,8 @@ func TestBFTClientInitializationFinalizesCertifiedDurableProposalBeforeStartingN
 	require.EqualValues(t, 121, rm.durableRecoveryBlock.Uint64())
 	require.Equal(t, api.HexBytes(certifiedRoot), rm.durableRecoveryRoot)
 	require.NotEmpty(t, rm.durableRecoveryCert)
-	require.Zero(t, rm.durableLoadCallCnt)
+	require.Equal(t, 1, rm.durableLoadCallCnt, "the normal startup path looks for a stored successor")
+	require.EqualValues(t, 123, rm.durableLoadBlock.Uint64())
 	require.Len(t, rm.startedRounds, 1)
 	require.EqualValues(t, 123, rm.startedRounds[0].Uint64())
 	require.Nil(t, client.proposedBlock)
@@ -1244,4 +1245,54 @@ func TestBFTClientInitializationFinalizesCertifiedEmptyDurableProposal(t *testin
 			require.Zero(t, rm.durableRecoveryCallCnt, "a proposal that is not the certified one must not be finalized (err=%v)", err)
 		})
 	}
+}
+
+// The empty round N was left `proposed` and a successor N+1 was stored before the next restart. Recovering N must continue on the normal startup path:
+// the stored N+1 is resumed with its own content and no fresh round is started over it; without a stored N+1 a fresh round starts exactly once.
+func TestBFTClientInitializationAfterEmptyRecoveryResumesStoredSuccessor(t *testing.T) {
+	log, err := logger.New("warn", "json", "", false)
+	require.NoError(t, err)
+
+	root := bytes.Repeat([]byte{0x10}, api.SiblingSize)
+	stored := func(round uint64, blockRoot []byte) *models.Block {
+		b := models.NewBlock(api.NewBigIntFromUint64(round), "unicity", 0, "1.0", "mainnet", api.NewHexBytes(blockRoot), api.NewHexBytes(root), nil, testSealTimestamp)
+		b.Status = models.FinalityStatusProposed
+		return b
+	}
+	newClient := func(blocks map[uint64]*models.Block) (*BFTClientImpl, *durableByRound) {
+		rm := &durableByRound{
+			stubRoundManager: &stubRoundManager{committedRoot: root, committedBlock: api.NewBigIntFromUint64(120), durableRecovered: true},
+			blocks:           blocks,
+		}
+		client := &BFTClientImpl{logger: log, roundManager: rm}
+		client.status.Store(initializing)
+		return client, rm
+	}
+	uc := testUnicityCertificate(121, 90, root, root)
+	tr := &certification.TechnicalRecord{Round: 122, Epoch: 1}
+
+	t.Run("stored successor is resumed", func(t *testing.T) {
+		client, rm := newClient(map[uint64]*models.Block{
+			121: stored(121, root),
+			122: stored(122, bytes.Repeat([]byte{0x30}, api.SiblingSize)),
+		})
+		err := client.handleUnicityCertificate(t.Context(), uc, tr)
+
+		// resuming sends a certification request, which this bare client cannot do
+		require.ErrorContains(t, err, "BFT client network is not initialized")
+		require.Equal(t, 1, rm.durableRecoveryCallCnt)
+		require.EqualValues(t, 121, rm.durableRecoveryBlock.Uint64())
+		require.Equal(t, []uint64{121, 122}, rm.loads)
+		require.Empty(t, rm.startedRounds, "no fresh round over a stored proposal")
+	})
+
+	t.Run("no stored successor starts one fresh round", func(t *testing.T) {
+		client, rm := newClient(map[uint64]*models.Block{121: stored(121, root)})
+		require.NoError(t, client.handleUnicityCertificate(t.Context(), uc, tr))
+
+		require.Equal(t, 1, rm.durableRecoveryCallCnt)
+		require.Len(t, rm.startedRounds, 1)
+		require.EqualValues(t, 122, rm.startedRounds[0].Uint64())
+		require.Equal(t, normal, client.status.Load().(status))
+	})
 }

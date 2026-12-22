@@ -725,16 +725,7 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 			c.logger.WithContext(ctx).Info("Durable proposal finalized from initialization UC",
 				"ucRound", uc.GetRoundNumber(),
 				"nextRoundNumber", nextRoundNumber.String())
-			err := c.roundManager.StartNewRound(ctx, api.NewBigInt(nextRoundNumber), referenceTimeFromUC(uc))
-			if err != nil {
-				c.logger.WithContext(ctx).Error("Failed to start first round after durable proposal recovery",
-					"nextRoundNumber", nextRoundNumber.String(),
-					"error", err.Error())
-				rollbackInitialization()
-				return err
-			}
-			completeInitialization()
-			return nil
+			// continue below: a stored successor proposal is resumed, otherwise a fresh round starts
 		}
 		resumed, err := c.resumeDurableProposalLocked(ctx, api.NewBigInt(nextRoundNumber))
 		if err != nil {
