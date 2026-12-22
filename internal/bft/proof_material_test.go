@@ -173,7 +173,7 @@ func Test_ProofMaterial_RepeatUC(t *testing.T) {
 	prev := prooftest.New(t, 2, 7, root, 80)
 	repeat := prooftest.New(t, 2, 7, root, 81)
 	repeat.UC.InputRecord.PreviousHash = prev.UC.InputRecord.PreviousHash
-	rm := &stubRoundManager{}
+	rm := &stubRoundManager{committedRoot: prev.UC.InputRecord.Hash, committedBlock: api.NewBigIntFromUint64(7)}
 	c, sink := newProofClient(t, rm, repeat)
 	c.luc.Store(prev.UC)
 	c.lastRootRound.Store(80)

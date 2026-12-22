@@ -697,7 +697,7 @@ func TestBFTClientRepeatUCCompletesInitialization(t *testing.T) {
 	root := bytes.Repeat([]byte{0x32}, api.SiblingSize)
 	previousUC := testUnicityCertificate(10, 20, root, nil)
 	repeatUC := testUnicityCertificate(10, 21, root, previousUC.InputRecord.PreviousHash)
-	rm := &stubRoundManager{}
+	rm := &stubRoundManager{committedRoot: root, committedBlock: api.NewBigIntFromUint64(10)}
 	client := &BFTClientImpl{
 		logger:       log,
 		roundManager: rm,
@@ -716,6 +716,38 @@ func TestBFTClientRepeatUCCompletesInitialization(t *testing.T) {
 	require.Same(t, repeatUC, client.luc.Load())
 	require.Len(t, rm.startedRounds, 1)
 	require.EqualValues(t, 12, rm.startedRounds[0].Uint64())
+}
+
+func TestBFTClientRepeatUCKeepsCollectionStoppedWhenRecoveryFails(t *testing.T) {
+	log, err := logger.New("warn", "json", "", false)
+	require.NoError(t, err)
+
+	root := bytes.Repeat([]byte{0x32}, api.SiblingSize)
+	held := testUnicityCertificate(10, 20, root, nil)
+	repeated := testUnicityCertificate(10, 21, root, held.InputRecord.PreviousHash)
+	rm := &stubRoundManager{committedRoot: root, committedBlock: api.NewBigIntFromUint64(9)}
+	client := &BFTClientImpl{logger: log, roundManager: rm}
+	client.status.Store(initializing)
+	client.luc.Store(held)
+	client.lastRootRound.Store(held.GetRootRoundNumber())
+	client.nextExpectedRound.Store(11)
+	tr := &certification.TechnicalRecord{Round: 12, Epoch: 1}
+
+	// The root alone also matches at some empty blocks. A missing durable
+	// proposal at the certified height must still stop collection.
+	require.ErrorIs(t, client.handleUnicityCertificate(t.Context(), repeated, tr), ErrCertifiedStateMismatch)
+	require.Len(t, rm.startedRounds, 0)
+	require.Equal(t, 1, rm.durableRecoveryCallCnt)
+
+	rm.durableRecoveryErr = errors.New("temporary recovery failure")
+	require.ErrorContains(t, client.handleUnicityCertificate(t.Context(), repeated, tr), "temporary recovery failure")
+	require.Len(t, rm.startedRounds, 0)
+	require.Equal(t, 2, rm.durableRecoveryCallCnt)
+	require.EqualValues(t, 10, rm.durableRecoveryBlock.Uint64())
+	require.Equal(t, 0, rm.durableAbandonCallCnt)
+	require.Same(t, held, client.luc.Load())
+	require.EqualValues(t, 11, client.nextExpectedRound.Load())
+	require.Equal(t, initializing, client.status.Load())
 }
 
 func TestBFTClientCanceledFinalizationDoesNotPublishFatal(t *testing.T) {
@@ -958,7 +990,7 @@ func TestBFTClientRepeatUCStartsFreshRound(t *testing.T) {
 	root := bytes.Repeat([]byte{0x44}, api.SiblingSize)
 	prevUC := testUnicityCertificate(52, 80, root, nil)
 	repeatUC := testUnicityCertificate(52, 81, root, prevUC.InputRecord.PreviousHash)
-	rm := &stubRoundManager{}
+	rm := &stubRoundManager{committedRoot: root, committedBlock: api.NewBigIntFromUint64(52)}
 	client := &BFTClientImpl{
 		logger:       log,
 		roundManager: rm,

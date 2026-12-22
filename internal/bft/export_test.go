@@ -1,0 +1,51 @@
+package bft
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"github.com/unicitynetwork/bft-core/network/protocol/certification"
+
+	"github.com/unicitynetwork/aggregator-go/internal/logger"
+	"github.com/unicitynetwork/aggregator-go/internal/models"
+)
+
+// DeliverRepeatAfterDemotion exercises the real UC handler and Stop without a
+// P2P session. The external test supplies a round manager backed by storage.
+func DeliverRepeatAfterDemotion(t *testing.T, log *logger.Logger, rm RoundManager, block *models.Block, finalizing <-chan struct{}, repeatTime uint64) error {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	height := block.Index.Uint64()
+	previous := testUnicityCertificate(height-1, 19, block.PreviousBlockHash, nil)
+	held := testUnicityCertificate(height, 20, block.RootHash, block.PreviousBlockHash)
+	held.UnicitySeal.Timestamp = block.ReferenceTime
+	client := &BFTClientImpl{logger: log, roundManager: rm, proposedBlock: block, msgLoopCancelFn: cancel}
+	client.status.Store(normal)
+	client.luc.Store(previous)
+	result := make(chan error, 1)
+	go func() {
+		result <- client.handleUnicityCertificate(ctx, held, &certification.TechnicalRecord{Round: height + 1, Epoch: 1})
+	}()
+	select {
+	case <-finalizing:
+	case err := <-result:
+		t.Fatalf("UC did not reach local finalization: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("UC did not reach local finalization")
+	}
+	client.Stop()
+	require.ErrorIs(t, <-result, context.Canceled)
+	require.Same(t, held, client.luc.Load())
+	require.Nil(t, client.proposedBlock)
+
+	// A new HA session starts in initializing state and the root replies
+	// with the same input record under a newer seal.
+	client.status.Store(initializing)
+	repeated := testUnicityCertificate(height, 21, block.RootHash, block.PreviousBlockHash)
+	repeated.UnicitySeal.Timestamp = repeatTime
+	return client.handleUnicityCertificate(t.Context(), repeated, &certification.TechnicalRecord{Round: height + 2, Epoch: 1})
+}
