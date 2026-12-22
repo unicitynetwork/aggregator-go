@@ -522,102 +522,51 @@ func (suite *RedisTestSuite) TestCommitmentPipeline_PeriodicCleanup() {
 		customStorage.Close(ctx)
 	}()
 
-	// Store more than the max stream length to verify trimming works
-	targetCount := 15000
-	batchSize := 5000
-	numBatches := (targetCount + batchSize - 1) / batchSize
-
-	suite.T().Logf("Storing %d commitments (max stream length: %d)...", targetCount, testMaxStreamLen)
-
-	for i := 0; i < numBatches; i++ {
-		remaining := targetCount - (i * batchSize)
-		currentBatchSize := batchSize
-		if remaining < batchSize {
-			currentBatchSize = remaining
-		}
-
-		batch := make([]*models.CertificationRequest, currentBatchSize)
-		for j := 0; j < currentBatchSize; j++ {
-			batch[j] = createTestCommitment()
-		}
-
-		err := customStorage.StoreBatch(ctx, batch)
-		require.NoError(suite.T(), err)
-	}
-
-	// Wait for async processing
-	time.Sleep(200 * time.Millisecond)
-
-	// Stream and ack all commitments so trimming can safely remove them
-	commitmentChan := make(chan *models.CertificationRequest, 2000)
-	streamCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	// Keep the consumer active through both cycles. Race instrumentation can
+	// make delivery much slower than the cleanup interval.
+	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-
+	commitments := make(chan *models.CertificationRequest, 2000)
+	streamDone := make(chan error, 1)
 	go func() {
-		_ = customStorage.StreamCertificationRequests(streamCtx, commitmentChan)
+		streamDone <- customStorage.StreamCertificationRequests(streamCtx, commitments)
 	}()
 
-	var received []*models.CertificationRequest
-	timeout := time.After(4 * time.Second)
-CollectLoop:
-	for {
-		select {
-		case c := <-commitmentChan:
-			received = append(received, c)
-			if len(received) == targetCount {
-				break CollectLoop
+	const batchSize = 5000
+	const targetCount = 3 * batchSize
+	for cycle := 1; cycle <= 2; cycle++ {
+		for range targetCount / batchSize {
+			batch := make([]*models.CertificationRequest, batchSize)
+			for i := range batch {
+				batch[i] = createTestCommitment()
 			}
-		case <-timeout:
-			break CollectLoop
+			require.NoError(suite.T(), customStorage.StoreBatch(ctx, batch))
 		}
-	}
-	require.Equal(suite.T(), targetCount, len(received), "Should stream all commitments before cleanup")
-	require.NoError(suite.T(), customStorage.MarkProcessed(ctx, toAckEntries(received)))
 
-	// Check initial count (may be full or already trimmed depending on timing)
-	countBefore, err := customStorage.Count(ctx)
-	require.NoError(suite.T(), err)
-	suite.T().Logf("Stream count after storage: %d (target: %d, max: %d)", countBefore, targetCount, testMaxStreamLen)
+		received := make([]*models.CertificationRequest, 0, targetCount)
+		timeout := time.After(2 * time.Minute)
+		for len(received) < targetCount {
+			select {
+			case c := <-commitments:
+				received = append(received, c)
+			case err := <-streamDone:
+				suite.T().Fatalf("cycle %d: stream stopped after %d of %d commitments: %v", cycle, len(received), targetCount, err)
+			case <-timeout:
+				suite.T().Fatalf("cycle %d: received %d of %d commitments", cycle, len(received), targetCount)
+			}
+		}
 
-	// If stream exceeds max, wait for periodic cleanup (runs every 1 second)
-	if countBefore > testMaxStreamLen {
-		suite.T().Log("Waiting for periodic cleanup to trim stream...")
-		time.Sleep(1500 * time.Millisecond)
-
-		countAfter, err := customStorage.Count(ctx)
+		// Unacknowledged entries keep each cycle over the limit until this ACK.
+		before, err := customStorage.Count(ctx)
 		require.NoError(suite.T(), err)
-		suite.T().Logf("Stream count after cleanup: %d (max: %d)", countAfter, testMaxStreamLen)
-
-		assert.LessOrEqual(suite.T(), countAfter, testMaxStreamLen,
-			"Stream should be trimmed to maxStreamLength after periodic cleanup")
+		require.Greater(suite.T(), before, testMaxStreamLen, "cycle %d", cycle)
+		require.NoError(suite.T(), customStorage.MarkProcessed(ctx, toAckEntries(received)))
+		require.EventuallyWithT(suite.T(), func(c *assert.CollectT) {
+			count, err := customStorage.Count(ctx)
+			require.NoError(c, err)
+			require.LessOrEqual(c, count, testMaxStreamLen, "cycle %d", cycle)
+		}, 30*time.Second, 100*time.Millisecond)
 	}
-
-	// Store more commitments to exceed limit again
-	suite.T().Log("Storing 3K more commitments...")
-	moreBatch := make([]*models.CertificationRequest, 3000)
-	for j := 0; j < 3000; j++ {
-		moreBatch[j] = createTestCommitment()
-	}
-	err = customStorage.StoreBatch(ctx, moreBatch)
-	require.NoError(suite.T(), err)
-
-	time.Sleep(200 * time.Millisecond)
-
-	countBeforeSecond, err := customStorage.Count(ctx)
-	require.NoError(suite.T(), err)
-	suite.T().Logf("Stream count before second cleanup: %d", countBeforeSecond)
-
-	// Wait for second periodic cleanup cycle
-	suite.T().Log("Waiting for second cleanup cycle...")
-	time.Sleep(1200 * time.Millisecond)
-
-	countFinal, err := customStorage.Count(ctx)
-	require.NoError(suite.T(), err)
-	suite.T().Logf("Stream count after second cleanup: %d (max: %d)", countFinal, testMaxStreamLen)
-
-	// Verify still trimmed to limit
-	assert.LessOrEqual(suite.T(), countFinal, testMaxStreamLen,
-		"Stream should remain within maxStreamLength after second cleanup")
 }
 
 // Test 7: Restart Recovery - Verify pending and new messages are both recovered

@@ -141,6 +141,27 @@ func (s *ProofPublicationSuite) Test3_PublicationFailureNeverFailsCertification(
 	require.True(t, stored.Finalized)
 }
 
+func (s *ProofPublicationSuite) TestRecoveryPersistsStagedView() {
+	t := s.T()
+	ctx := t.Context()
+	rm, cat := s.newRM()
+	block, f := s.proposal(rm, 916, "staged-view", false)
+	rm.currentRound.Snapshot.Discard(ctx)
+	rm.currentRound = nil
+
+	ok, err := rm.FinalizeCertifiedProposal(ctx, block.Index, block.RootHash, block.UnicityCertificate, f.Raw)
+	require.NoError(t, err)
+	require.True(t, ok)
+	stored, err := s.storage.BlockStorage().GetByNumber(ctx, block.Index)
+	require.NoError(t, err)
+	require.Equal(t, block.UnicityCertificate, stored.UnicityCertificate)
+	require.Equal(t, api.HexBytes(f.Raw), stored.PartitionView)
+	lease, err := cat.AcquireLatest(ctx)
+	require.NoError(t, err)
+	defer lease.Release()
+	require.Equal(t, f.Raw, lease.PartitionView())
+}
+
 func (s *ProofPublicationSuite) Test4_DurableRecoveryPublishesAndLateViewFills() {
 	t := s.T()
 	ctx := context.Background()
@@ -151,7 +172,7 @@ func (s *ProofPublicationSuite) Test4_DurableRecoveryPublishesAndLateViewFills()
 	rm.currentRound.Snapshot.Discard(ctx)
 	rm.currentRound = nil
 
-	recovered, err := rm.FinalizeCertifiedProposal(ctx, block.Index, block.RootHash, uc)
+	recovered, err := rm.FinalizeCertifiedProposal(ctx, block.Index, block.RootHash, uc, nil)
 	require.NoError(t, err)
 	require.True(t, recovered)
 
@@ -271,7 +292,7 @@ func (s *ProofPublicationSuite) Test6_RecoveryAndLateMaterialNotify() {
 	rm.SetWaitNotifier(probe.fn)
 	rm.proofPub.SetNotify(rm.notifyWaiters)
 
-	recovered, err := rm.FinalizeCertifiedProposal(ctx, block.Index, block.RootHash, uc)
+	recovered, err := rm.FinalizeCertifiedProposal(ctx, block.Index, block.RootHash, uc, nil)
 	require.NoError(t, err)
 	require.True(t, recovered)
 	require.Equal(t, 1, probe.calls)
