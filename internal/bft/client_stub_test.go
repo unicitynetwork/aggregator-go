@@ -750,6 +750,34 @@ func TestBFTClientRepeatUCKeepsCollectionStoppedWhenRecoveryFails(t *testing.T) 
 	require.Equal(t, initializing, client.status.Load())
 }
 
+func TestBFTClientRepeatUCReportsRecoveredBlockBehindCommittedState(t *testing.T) {
+	log, err := logger.New("warn", "json", "", false)
+	require.NoError(t, err)
+	eventBus := events.NewEventBus(log)
+	fatalEvents := eventBus.Subscribe(events.TopicFatalError)
+
+	previousRoot := bytes.Repeat([]byte{0x31}, api.SiblingSize)
+	root := bytes.Repeat([]byte{0x32}, api.SiblingSize)
+	held := testUnicityCertificate(10, 20, root, previousRoot)
+	repeated := testUnicityCertificate(10, 21, root, previousRoot)
+	// Storage reports block 10 as finalized, but the committed SMT state stays at block 9.
+	rm := &stubRoundManager{committedRoot: previousRoot, committedBlock: api.NewBigIntFromUint64(9), durableRecovered: true}
+	client := &BFTClientImpl{logger: log, eventBus: eventBus, roundManager: rm}
+	client.status.Store(initializing)
+	client.luc.Store(held)
+	client.lastRootRound.Store(held.GetRootRoundNumber())
+	client.nextExpectedRound.Store(11)
+
+	err = client.handleUnicityCertificate(t.Context(), repeated, &certification.TechnicalRecord{Round: 12, Epoch: 1})
+	require.ErrorIs(t, err, ErrCertifiedStateMismatch)
+	require.ErrorContains(t, err, "finalized in storage")
+	require.Equal(t, 1, rm.durableRecoveryCallCnt)
+	require.Empty(t, rm.startedRounds)
+	require.Same(t, held, client.luc.Load())
+	require.EqualValues(t, 11, client.nextExpectedRound.Load())
+	require.Len(t, fatalEvents, 1)
+}
+
 func TestBFTClientCanceledFinalizationDoesNotPublishFatal(t *testing.T) {
 	log, err := logger.New("warn", "json", "", false)
 	require.NoError(t, err)

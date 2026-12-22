@@ -1253,6 +1253,17 @@ func (c *BFTClientImpl) reconcileRepeatedUC(ctx context.Context, uc *types.Unici
 			if matchesCertifiedState(uc, certifiedRound, localRoot, localRound) {
 				return true, nil
 			}
+			// Storage holds the block as finalized while the SMT is behind it, for example when the disk
+			// backend marked the block finalized and then failed to commit the snapshot. Every later
+			// repeat UC would end here again; a restart replays the finalized block into the SMT.
+			err = fmt.Errorf("%w: repeat UC round %s is finalized in storage, local state is round %v root %x",
+				ErrCertifiedStateMismatch, certifiedRound, localRound, localRoot)
+			c.logger.WithContext(ctx).Error("Recovered certified proposal did not reach the committed state",
+				"ucRound", certifiedRound.String(),
+				"error", err.Error())
+			metrics.BFTErrorsTotal.Inc()
+			c.publishFatalError(ctx, err)
+			return false, err
 		}
 	}
 
