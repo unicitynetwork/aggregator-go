@@ -1179,3 +1179,69 @@ func testUnicityCertificate(round, rootRound uint64, root []byte, previous []byt
 		UnicitySeal: &types.UnicitySeal{RootChainRoundNumber: rootRound, Timestamp: testSealTimestamp},
 	}
 }
+
+// durableByRound serves stored proposals by round, as the real round manager does; the plain stub returns one fixed block for any round.
+type durableByRound struct {
+	*stubRoundManager
+	blocks map[uint64]*models.Block
+	loads  []uint64
+}
+
+func (d *durableByRound) LoadDurableProposal(_ context.Context, blockNumber *api.BigInt) (*models.Block, bool, error) {
+	d.loads = append(d.loads, blockNumber.Uint64())
+	b, ok := d.blocks[blockNumber.Uint64()]
+	return b, ok, nil
+}
+
+// An empty round leaves the root unchanged, so the certified root equals the local one. After a restart the certified durable proposal must still be
+// finalized, bound by round and proposal and not by the root alone.
+func TestBFTClientInitializationFinalizesCertifiedEmptyDurableProposal(t *testing.T) {
+	log, err := logger.New("warn", "json", "", false)
+	require.NoError(t, err)
+
+	root := bytes.Repeat([]byte{0x10}, api.SiblingSize)
+	otherRoot := bytes.Repeat([]byte{0x20}, api.SiblingSize)
+	proposal := func(round uint64, blockRoot []byte) *models.Block {
+		return models.NewBlock(api.NewBigIntFromUint64(round), "unicity", 0, "1.0", "mainnet", api.NewHexBytes(blockRoot), nil, nil, testSealTimestamp)
+	}
+
+	// The certificate is for round 121 with the unchanged root; the next round is 122.
+	tests := []struct {
+		name         string
+		committed    uint64 // local committed block, same root as the certified one
+		durable      map[uint64]*models.Block
+		wantFinalize bool
+	}{
+		{name: "certified empty proposal is finalized", committed: 120, durable: map[uint64]*models.Block{121: proposal(121, root)}, wantFinalize: true},
+		{name: "proposal of another round is not finalized", committed: 120, durable: map[uint64]*models.Block{120: proposal(120, root), 122: proposal(122, root)}},
+		{name: "proposal with another root is not finalized", committed: 120, durable: map[uint64]*models.Block{121: proposal(121, otherRoot)}},
+		{name: "already committed round is not finalized again", committed: 121, durable: map[uint64]*models.Block{121: proposal(121, root)}},
+		{name: "no durable proposal", committed: 120},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rm := &durableByRound{
+				stubRoundManager: &stubRoundManager{committedRoot: root, committedBlock: api.NewBigIntFromUint64(tc.committed), durableRecovered: true},
+				blocks:           tc.durable,
+			}
+			client := &BFTClientImpl{logger: log, roundManager: rm}
+			client.status.Store(initializing)
+
+			err := client.handleUnicityCertificate(t.Context(), testUnicityCertificate(121, 90, root, root), &certification.TechnicalRecord{Round: 122, Epoch: 1})
+
+			if tc.wantFinalize {
+				require.NoError(t, err)
+				require.Equal(t, 1, rm.durableRecoveryCallCnt)
+				require.EqualValues(t, 121, rm.durableRecoveryBlock.Uint64())
+				require.Equal(t, api.HexBytes(root), rm.durableRecoveryRoot)
+				require.NotEmpty(t, rm.durableRecoveryCert)
+				require.Len(t, rm.startedRounds, 1)
+				require.EqualValues(t, 122, rm.startedRounds[0].Uint64())
+				require.Nil(t, client.proposedBlock)
+				require.Equal(t, normal, client.status.Load().(status))
+				return
+			}
+			require.Zero(t, rm.durableRecoveryCallCnt, "a proposal that is not the certified one must not be finalized (err=%v)", err)
+		})
+	}
+}
