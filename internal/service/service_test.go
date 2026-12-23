@@ -1622,3 +1622,17 @@ func TestCertificationRequestClearsPendingMarkOverProcessedDuplicate(t *testing.
 		})
 	}
 }
+
+// The aggregator produces no no-deletion proof and says so, in both modes; there is no placeholder.
+func TestGetNoDeletionProofIsNotSupported(t *testing.T) {
+	for name, svc := range map[string]interface {
+		GetNoDeletionProof(context.Context) (*api.GetNoDeletionProofResponse, error)
+	}{
+		"aggregator": &AggregatorService{},
+		"parent":     &ParentAggregatorService{},
+	} {
+		resp, err := svc.GetNoDeletionProof(context.Background())
+		require.Nil(t, resp, name)
+		require.ErrorIs(t, err, api.ErrNotSupported, name)
+	}
+}
