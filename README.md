@@ -16,13 +16,13 @@ root), or a rejection without snapshot metadata. There is no freshness option: a
 The Unicity Aggregator implements a decentralized Agent-Aggregator communication layer that enables:
 
 1. **State Transition Submission**: Agents submit state transition requests to the aggregation layer
-2. **Proof Generation**: Retrieval of timestamped inclusion proofs and global non-deletion proofs
+2. **Proof Generation**: Retrieval of timestamped inclusion proofs
 3. **Block Management**: Blockchain block creation and querying capabilities
 4. **High Availability**: Distributed processing with automatic leader election
 
 ## Features
 
-- ✅ **JSON-RPC 2.0 API** - Complete implementation of all aggregator methods
+- ✅ **JSON-RPC 2.0 API** - All aggregator methods except `get_no_deletion_proof`, which is answered as not supported
 - ✅ **MongoDB Integration** - Efficient storage with proper indexing
 - ✅ **High Availability** - Leader election and distributed processing
 - ✅ **Signature Validation** - Full secp256k1 cryptographic validation for commitments
