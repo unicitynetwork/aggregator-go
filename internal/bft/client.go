@@ -152,6 +152,11 @@ type (
 		ValidateDurableProposal(ctx context.Context, block *models.Block, baseRoot []byte) (bool, error)
 	}
 
+	// FinalizedRoundChecker reports whether storage holds the block for a round as finalized with the given root.
+	FinalizedRoundChecker interface {
+		IsFinalizedWithRoot(ctx context.Context, blockNumber *api.BigInt, rootHash api.HexBytes) (bool, error)
+	}
+
 	DurableProposalAbandoner interface {
 		AbandonDurableProposal(ctx context.Context, block *models.Block) error
 	}
@@ -1298,7 +1303,22 @@ func (c *BFTClientImpl) finalizeCertifiedDurableProposalLocked(ctx context.Conte
 		if err != nil {
 			return false, fmt.Errorf("failed to load durable proposal for round %s: %w", round.String(), err)
 		}
-		if !found || block == nil || block.Index.Cmp(round.Int) != 0 || !bytes.Equal(block.RootHash, uc.InputRecord.Hash) {
+		if !found || block == nil {
+			// The round can already be finalized in storage while the local height is still one behind,
+			// for example when a previous leader finalized it after this node synced. Finalizing it again
+			// advances the local height, which the next request requires.
+			checker, ok := c.roundManager.(FinalizedRoundChecker)
+			if !ok {
+				return false, nil
+			}
+			finalized, err := checker.IsFinalizedWithRoot(ctx, round, api.HexBytes(uc.InputRecord.Hash))
+			if err != nil {
+				return false, fmt.Errorf("failed to check finalized block for round %s: %w", round.String(), err)
+			}
+			if !finalized {
+				return false, nil
+			}
+		} else if block.Index.Cmp(round.Int) != 0 || !bytes.Equal(block.RootHash, uc.InputRecord.Hash) {
 			return false, nil
 		}
 	}

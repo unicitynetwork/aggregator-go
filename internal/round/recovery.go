@@ -211,6 +211,15 @@ func (rm *RoundManager) LoadDurableProposal(ctx context.Context, blockNumber *ap
 	return block, true, nil
 }
 
+// IsFinalizedWithRoot reports whether the stored block for blockNumber is finalized with rootHash.
+func (rm *RoundManager) IsFinalizedWithRoot(ctx context.Context, blockNumber *api.BigInt, rootHash api.HexBytes) (bool, error) {
+	block, err := getBlockAnyFinalization(ctx, rm.storage, blockNumber)
+	if err != nil {
+		return false, fmt.Errorf("failed to load block %s: %w", blockNumber.String(), err)
+	}
+	return block != nil && block.Finalized && bytes.Equal(block.RootHash, rootHash), nil
+}
+
 // ValidateDurableProposal checks a legacy proposal against the authenticated base
 // root. Reconstruct only its stored leaves, never the entire tree or history.
 func (rm *RoundManager) ValidateDurableProposal(ctx context.Context, block *models.Block, baseRoot []byte) (bool, error) {
