@@ -3,6 +3,7 @@ package round
 import (
 	"bytes"
 	"context"
+	"math/big"
 	"testing"
 	"time"
 
@@ -502,6 +503,45 @@ func (suite *ParentRoundManagerTestSuite) TestReactivateDeactivatesPreviousActiv
 }
 
 // TestParentRoundManagerSuite runs the test suite
+// A parent that has certified only empty rounds stores no SMT nodes. After a restart, its empty tree
+// must be at the height of the latest finalized block: the BFT client proposes the next round only
+// when the committed height equals the round of the latest UC.
+func (suite *ParentRoundManagerTestSuite) TestRestartAfterOnlyEmptyRoundsRestoresTheCommittedHeight() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	newParent := func() *ParentRoundManager {
+		prm, err := NewParentRoundManager(ctx, suite.cfg, suite.logger, suite.storage, nil, suite.eventBus,
+			smt.NewThreadSafeSMT(smt.NewParentSparseMerkleTree(api.SHA256, suite.cfg.Sharding.ShardIDLength)), suite.storage.TrustBaseStorage())
+		suite.Require().NoError(err)
+		return prm
+	}
+
+	first := newParent()
+	suite.Require().NoError(first.Start(ctx))
+	suite.Require().NoError(first.Activate(ctx))
+	suite.Require().Eventually(func() bool {
+		block, err := suite.storage.BlockStorage().GetLatest(ctx)
+		return err == nil && block != nil && block.Index.Cmp(big.NewInt(2)) >= 0
+	}, 10*time.Second, 50*time.Millisecond, "the parent finalizes empty rounds")
+	suite.Require().NoError(first.Deactivate(ctx))
+	suite.Require().NoError(first.Stop(ctx))
+
+	latest, err := suite.storage.BlockStorage().GetLatest(ctx)
+	suite.Require().NoError(err)
+	smtNodes, err := suite.storage.SmtStorage().GetAll(ctx)
+	suite.Require().NoError(err)
+	suite.Require().Empty(smtNodes, "only empty rounds: no shard state is stored")
+
+	restarted := newParent()
+	defer restarted.Stop(ctx)
+	suite.Require().NoError(restarted.reconstructParentSMT(ctx))
+	root, height, err := restarted.CommittedRoot(ctx)
+	suite.Require().NoError(err)
+	suite.Require().NotNil(height, "the empty tree is at the height of the latest finalized block")
+	suite.Require().Equal(latest.Index.String(), height.String())
+	suite.Require().Equal([]byte(latest.RootHash), root)
+}
+
 func TestParentRoundManagerSuite(t *testing.T) {
 	suite.Run(t, new(ParentRoundManagerTestSuite))
 }

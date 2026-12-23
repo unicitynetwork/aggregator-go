@@ -754,8 +754,7 @@ func (prm *ParentRoundManager) reconstructParentSMT(ctx context.Context) error {
 	}
 
 	if len(smtNodes) == 0 {
-		prm.logger.WithContext(ctx).Info("No existing SMT nodes found, starting with empty parent SMT")
-		return nil
+		return prm.restoreEmptyParentSMTHeight(ctx)
 	}
 
 	prm.logger.WithContext(ctx).Info("Reconstructing parent SMT from current shard states",
@@ -798,6 +797,26 @@ func (prm *ParentRoundManager) reconstructParentSMT(ctx context.Context) error {
 		prm.smtBackend.SetCommittedBlockNumber(latestBlock.Index)
 	}
 
+	return nil
+}
+
+// restoreEmptyParentSMTHeight restores the committed height of an empty parent SMT. With no shard
+// state stored, the tree is empty. When the latest finalized block has the empty root, the parent
+// has certified only empty rounds, and that block is the committed height of the empty tree. The BFT
+// client proposes the next round only when the committed height equals the round of the latest UC.
+func (prm *ParentRoundManager) restoreEmptyParentSMTHeight(ctx context.Context) error {
+	latestBlock, err := prm.storage.BlockStorage().GetLatest(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get latest block for empty parent SMT restoration: %w", err)
+	}
+	if latestBlock == nil || !bytes.Equal(prm.parentSMT.GetRootHashRaw(), latestBlock.RootHash) {
+		prm.logger.WithContext(ctx).Info("No existing SMT nodes found, starting with empty parent SMT")
+		return nil
+	}
+	prm.smtBackend.SetCommittedBlockNumber(latestBlock.Index)
+	prm.logger.WithContext(ctx).Info("No SMT nodes found in storage; latest finalized block has the empty root",
+		"latestBlockNumber", latestBlock.Index.String(),
+		"rootHash", latestBlock.RootHash.String())
 	return nil
 }
 
