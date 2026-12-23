@@ -965,6 +965,70 @@ func (s *RecoveryTestSuite) Test16_RecoveryCallsCleanup() {
 }
 
 // Helper to read pending commitments to make them "claimed" state
+// newMemoryRoundManager builds a round manager over the suite storage with an empty memory SMT.
+func (s *RecoveryTestSuite) newMemoryRoundManager(tracker *state.Tracker) *RoundManager {
+	cfg := config.Config{
+		Database: config.DatabaseConfig{Database: "test_recovery"},
+		Processing: config.ProcessingConfig{
+			CommitmentStreamBufferSize: 16,
+			MaxCommitmentsPerRound:     1000,
+		},
+		Sharding: config.ShardingConfig{Mode: config.ShardingModeStandalone},
+	}
+	rm, err := NewRoundManager(s.ctx, &cfg, s.testLogger, s.commitmentQueue, s.storage, nil, tracker, nil,
+		events.NewEventBus(s.testLogger), smt.NewThreadSafeSMT(smt.NewSparseMerkleTree(api.SHA256, api.StateTreeKeyLengthBits)), nil)
+	s.Require().NoError(err)
+	return rm
+}
+
+func (s *RecoveryTestSuite) storeFinalizedBlocks(root []byte, numbers ...int64) {
+	for _, n := range numbers {
+		block := models.NewBlock(api.NewBigInt(big.NewInt(n)), "unicity", 0, "1.0", "mainnet", api.HexBytes(root), nil, nil, 1755000000)
+		block.Finalized = true
+		block.Status = models.FinalityStatusFinalized
+		s.Require().NoError(s.storage.BlockStorage().Store(s.ctx, block))
+	}
+}
+
+// Empty rounds store no SMT nodes. After a restart over a history of only empty rounds, the memory
+// SMT starts from the empty tree at the latest finalized block, not at no block at all: a repeat UC
+// for that block then finds the local state at its round instead of behind it.
+func (s *RecoveryTestSuite) Test17_RestoreEmptyHistoryRestoresCommittedBlockNumber() {
+	t := s.T()
+	emptyRoot := smt.NewSparseMerkleTree(api.SHA256, api.StateTreeKeyLengthBits).GetRootHashRaw()
+	s.storeFinalizedBlocks(emptyRoot, 1, 2, 3)
+
+	tracker := state.NewSyncStateTracker()
+	rm := s.newMemoryRoundManager(tracker)
+	restored, err := rm.restoreSmtFromStorage(s.ctx)
+	require.NoError(t, err)
+	require.NotNil(t, restored)
+	require.EqualValues(t, 3, restored.Int64())
+
+	root, blockNumber, err := rm.CommittedRoot(s.ctx)
+	require.NoError(t, err)
+	require.Equal(t, emptyRoot, root)
+	require.NotNil(t, blockNumber)
+	require.EqualValues(t, 3, blockNumber.Int64())
+	require.EqualValues(t, 3, tracker.GetLastSyncedBlock().Int64())
+}
+
+// Without SMT nodes and with a latest root that is not the empty root, startup keeps its earlier
+// behavior: the empty tree at no committed block.
+func (s *RecoveryTestSuite) Test17b_RestoreWithoutNodesKeepsNonEmptyHistoryUncommitted() {
+	t := s.T()
+	s.storeFinalizedBlocks(bytes.Repeat([]byte{0x17}, api.StateTreeKeyLengthBytes), 1)
+
+	rm := s.newMemoryRoundManager(state.NewSyncStateTracker())
+	restored, err := rm.restoreSmtFromStorage(s.ctx)
+	require.NoError(t, err)
+	require.Nil(t, restored)
+
+	_, blockNumber, err := rm.CommittedRoot(s.ctx)
+	require.NoError(t, err)
+	require.Nil(t, blockNumber)
+}
+
 func (s *RecoveryTestSuite) readPendingToMakeThemClaimed() {
 	// Reading from stream claims the messages (moves them to pending state)
 	commitmentChan := make(chan *models.CertificationRequest, 1000)
