@@ -3,6 +3,7 @@ package bft
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -117,6 +118,10 @@ type (
 		publishedMu   sync.Mutex
 		published     map[proofmaterial.Digest]bool // recent accepted UC digests -> partition view delivered to the sink
 		publishedFIFO []proofmaterial.Digest
+		// nextShardConfHash is the hash of the configured next shard configuration (nil: none).
+		// nextShardConfSeen is set by the first authenticated certificate under it, which is logged once.
+		nextShardConfHash []byte
+		nextShardConfSeen atomic.Bool
 	}
 
 	BFTClient interface {
@@ -189,6 +194,18 @@ func NewBFTClient(
 		authn:          newUCAuthenticator(conf.ShardConf.NetworkID, trustBaseStore),
 		proofStaging:   proofmaterial.NewStaging(proofmaterial.DefaultStagingEntries),
 		published:      map[proofmaterial.Digest]bool{},
+	}
+	confHashes, err := shardConfHashes(conf)
+	if err != nil {
+		return nil, err
+	}
+	bftClient.authn.withShardConfHashes(confHashes...)
+	if len(confHashes) > 1 {
+		bftClient.nextShardConfHash = confHashes[1]
+		logger.Info("Accepting certificates of the current and the next shard configuration",
+			"epoch", conf.ShardConf.Epoch, "hash", hex.EncodeToString(confHashes[0]),
+			"nextEpoch", conf.NextShardConf.Epoch, "nextEpochStart", conf.NextShardConf.EpochStart,
+			"nextHash", hex.EncodeToString(confHashes[1]))
 	}
 	topo, err := proofTopologyFromConfig(conf)
 	if err != nil {
@@ -1040,6 +1057,26 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 	return err
 }
 
+// shardConfHashes are the hashes of the configured shard configuration and of the optional next one
+// (BFT_NEXT_SHARD_CONF_FILE). The certificates of this shard must commit to one of them. The next one
+// covers a configuration change: its certificates are accepted from the switch on, with no restart at
+// that moment.
+func shardConfHashes(conf *config.BFTConfig) ([][]byte, error) {
+	current, err := conf.ShardConf.Hash(crypto.SHA256)
+	if err != nil {
+		return nil, fmt.Errorf("hashing the shard configuration: %w", err)
+	}
+	hashes := [][]byte{current}
+	if conf.NextShardConf != nil {
+		next, err := conf.NextShardConf.Hash(crypto.SHA256)
+		if err != nil {
+			return nil, fmt.Errorf("hashing the next shard configuration: %w", err)
+		}
+		hashes = append(hashes, next)
+	}
+	return hashes, nil
+}
+
 // proofTopologyFromConfig derives the OPTIONAL independently pinned topology used to
 // validate partition views more strictly (BFT_CONSOLIDATION_TOPOLOGY_FILE). Without it
 // views are authenticated by the seal alone: the scheme and every configuration hash are
@@ -1116,6 +1153,24 @@ func (c *BFTClientImpl) noteAuthenticated(ctx context.Context, uc *types.Unicity
 		c.logger.WithContext(ctx).Warn("failed to republish the admitted root peers, will retry", "error", err.Error())
 		c.catchup.RetryLater(time.Second)
 	}
+	c.noteShardConfSwitch(ctx, uc)
+}
+
+// noteShardConfSwitch logs the first authenticated certificate of the next shard configuration, once.
+// It marks the root's switch, not this node's handling of the certificate: from then on the root
+// certifies the shard under the next configuration, and the next file can be made
+// BFT_SHARD_CONF_FILE. Before it, the root may still answer a handshake with a certificate of the
+// current configuration.
+func (c *BFTClientImpl) noteShardConfSwitch(ctx context.Context, uc *types.UnicityCertificate) {
+	if c.nextShardConfHash == nil || !bytes.Equal(uc.ShardConfHash, c.nextShardConfHash) ||
+		!c.nextShardConfSeen.CompareAndSwap(false, true) {
+		return
+	}
+	c.logger.WithContext(ctx).Info("First certificate of the next shard configuration authenticated: "+
+		"BFT_NEXT_SHARD_CONF_FILE can now become BFT_SHARD_CONF_FILE",
+		"partitionRound", uc.GetRoundNumber(),
+		"rootRound", uc.GetRootRoundNumber(),
+		"shardConfHash", hex.EncodeToString(uc.ShardConfHash))
 }
 
 // ProofTopology returns the optional independently pinned topology (nil: none configured).

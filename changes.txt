@@ -1,3 +1,39 @@
+CHANGELOG ENTRY - 23 Dec 2026
+
+Unicity certificates are checked against the shard configuration.
+
+- The BFT client accepts only certificates that commit to the hash of the configured shard configuration
+  (BFT_SHARD_CONF_FILE). It used to accept a certificate of any configuration of the shard.
+- BFT_NEXT_SHARD_CONF_FILE (optional) names the next configuration, the successor of the current one (the same
+  network, partition type, partition and shard, the next epoch, a later epochStart). Certificates of either are
+  accepted, a certificate of a third configuration is refused, and a next configuration that is not the successor,
+  or a file holding JSON null, stops the start. The first certificate of the next configuration is logged.
+- Upgrade: nothing to set. To change the shard configuration, restart the nodes one at a time with the new file as
+  BFT_NEXT_SHARD_CONF_FILE before its epochStart. Once a node logs the first certificate of the next configuration,
+  make it BFT_SHARD_CONF_FILE at its next restart, together with an updated BFT_CONSOLIDATION_TOPOLOGY_FILE if one
+  is set (README, "Changing the shard configuration"). A node without the new configuration stops at the switch.
+
+CHANGELOG ENTRY - 23 Dec 2026
+
+The BFT stub needs an explicit opt-in.
+
+- With BFT_ENABLED=false, a standalone or parent node certifies its rounds with the BFT stub, whose certificates are
+  synthetic and unsigned. Such a node now refuses to start unless BFT_ALLOW_STUB=true is also set; the error names the
+  variable.
+- Upgrade: a standalone or parent node run with BFT_ENABLED=false, for example for a quick test without a root chain,
+  has to add BFT_ALLOW_STUB=true. Nothing else changes for it.
+- Child nodes never run the stub and need nothing. bft-shard mode requires BFT, as before.
+
+CHANGELOG ENTRY - 23 Dec 2026
+
+get_no_deletion_proof is not supported.
+
+- The method answers the JSON-RPC error -32601 ("get_no_deletion_proof is not supported by this aggregator") in
+  standalone, child and parent mode. It used to return a fixed placeholder result in standalone and child mode
+  (proof "mock_no_deletion_proof"), which a client could mistake for a proof. No known client calls the method.
+- The service methods return api.ErrNotSupported.
+- The block field noDeletionProofHash is unchanged.
+
 CHANGELOG ENTRY - 18 Oct 2026
 
 Non-inclusion verification returns a snapshot result (owner decisions C/D, schema 2).

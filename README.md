@@ -16,13 +16,13 @@ root), or a rejection without snapshot metadata. There is no freshness option: a
 The Unicity Aggregator implements a decentralized Agent-Aggregator communication layer that enables:
 
 1. **State Transition Submission**: Agents submit state transition requests to the aggregation layer
-2. **Proof Generation**: Retrieval of timestamped inclusion proofs and global non-deletion proofs
+2. **Proof Generation**: Retrieval of timestamped inclusion proofs
 3. **Block Management**: Blockchain block creation and querying capabilities
 4. **High Availability**: Distributed processing with automatic leader election
 
 ## Features
 
-- ✅ **JSON-RPC 2.0 API** - Complete implementation of all aggregator methods
+- ✅ **JSON-RPC 2.0 API** - All aggregator methods except `get_no_deletion_proof`, which is answered as not supported
 - ✅ **MongoDB Integration** - Efficient storage with proper indexing
 - ✅ **High Availability** - Leader election and distributed processing
 - ✅ **Signature Validation** - Full secp256k1 cryptographic validation for commitments
@@ -87,8 +87,10 @@ This will start:
 ### Basic Usage (Local Development)
 
 ```bash
-# Start MongoDB (if not using Docker)
-mongod --dbpath /your/db/path
+# Start MongoDB (if not using Docker). The aggregator needs it to run as a replica set.
+mongod --dbpath /your/db/path --replSet rs0
+# Once, in another terminal: initiate the single-member replica set
+mongosh --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"localhost:27017"}]})'
 
 # Run with default configuration
 ./bin/aggregator
@@ -103,6 +105,19 @@ export LOG_LEVEL="debug"
 The service will start on `http://localhost:3000` by default.
 
 > **⚠️ BFT Configuration Required**: For the aggregator to run properly, BFT configuration is required. This includes setting up BFT configuration files and bootstrap node addresses. See [bft-support.md](bft-support.md) for detailed setup instructions.
+
+#### Testing without a root chain
+
+For a quick test, a standalone aggregator can run without a root chain above it. The BFT stub then certifies every round itself. MongoDB must run as a replica set, as started above:
+
+```bash
+export MONGODB_URI="mongodb://localhost:27017"
+export BFT_ENABLED=false
+export BFT_ALLOW_STUB=true
+./bin/aggregator
+```
+
+> **⚠️ Tests only**: the stub's certificates are synthetic and unsigned, so nothing this node returns is a verifiable proof. Never use it for a real deployment. Without `BFT_ALLOW_STUB=true`, a standalone or parent node with `BFT_ENABLED=false` refuses to start.
 
 ## Configuration
 
@@ -262,7 +277,8 @@ make run
 
 | Variable                            | Description                                                                         | Default                          |
 |-------------------------------------|-------------------------------------------------------------------------------------|----------------------------------|
-| `BFT_ENABLED`                       | Enables or disables the BFT client integration.                                     | `true`                           |
+| `BFT_ENABLED`                       | Enables or disables the BFT client integration. With `false`, a standalone or parent node certifies its rounds with the BFT stub (tests only) and needs `BFT_ALLOW_STUB=true`. | `true`                           |
+| `BFT_ALLOW_STUB`                    | Allows a standalone or parent node to run the BFT stub (`BFT_ENABLED=false`). Its certificates are synthetic and unsigned. A child never runs the stub and does not need it. | `false`                          |
 | `BFT_ADDRESS`                       | The libp2p multiaddress for the BFT client to listen on.                            | `/ip4/0.0.0.0/tcp/9000`          |
 | `BFT_RPC_ADDRESS`                   | The BFT node's RPC API address.                                                     | `http://127.0.0.1:8002`          |
 | `BFT_ANNOUNCE_ADDRESSES`            | Comma-separated list of public callback multi-addresses to announce to other peers. | `""`                             |
@@ -273,7 +289,21 @@ make run
 | `BFT_INACTIVITY_TIMEOUT`            | Duration of inactivity before the BFT client sends a new handshake.                 | `5s`                             |
 | `SIGNING_KEY_FILE`                  | Path to the aggregator's signing key file (`keys.json`); also supplies the BFT key conf. | `""`                             |
 | `BFT_SHARD_CONF_FILE`               | Path to the aggregator shard configuration file.                                    | `bft-config/shard-conf-7_0.json` |
+| `BFT_NEXT_SHARD_CONF_FILE`          | Optional path to the next shard configuration file, the successor of `BFT_SHARD_CONF_FILE`. Certificates of either configuration are accepted; see [Changing the shard configuration](#changing-the-shard-configuration). | `""`                             |
 | `BFT_TRUST_BASE_FILES`              | Comma-separated list of paths to trust base files.                                  | `bft-config/trust-base.json`     |
+
+#### Changing the shard configuration
+
+Every unicity certificate commits to the hash of the shard configuration it was issued under. The aggregator accepts only certificates of its configured shard configuration (`BFT_SHARD_CONF_FILE`) and refuses those of any other. When the root chain switches the shard to a new configuration (the next epoch, from its `epochStart`), the certificates commit to the new hash from then on. A node that does not know the new configuration stops at the switch: it refuses every new certificate until it is restarted with the new file.
+
+To change the configuration without stopping:
+
+1. Before the new configuration's `epochStart`, restart the aggregator nodes one at a time with the new file as `BFT_NEXT_SHARD_CONF_FILE`, keeping the current file as `BFT_SHARD_CONF_FILE`. A node then accepts the certificates of both and follows the switch when it happens.
+2. After the switch, wait until the nodes have handled a certificate of the new configuration. Each node logs "First certificate of the next shard configuration authenticated" on the first one, at level `info`: with `LOG_LEVEL` `warn` or `error` the line is not shown. From then on, at the next restart of each node, make the new file `BFT_SHARD_CONF_FILE` and unset `BFT_NEXT_SHARD_CONF_FILE`. Reaching `epochStart` is not enough: right after it the root can still answer a handshake with its last certificate, which carries the old hash, and a node restarted with only the new file refuses it and waits in initialization until the next certificate arrives.
+
+The next file must be the successor of the current one: the same network, partition type, partition and shard, the next epoch and a later `epochStart`. Otherwise the aggregator refuses to start, as it does when the file holds no configuration (JSON `null`). At most two configurations are accepted at a time; a certificate of a third one is refused.
+
+If `BFT_CONSOLIDATION_TOPOLOGY_FILE` is set, update it in step 2 as well. It pins one configuration hash per shard. Until it names the new hash, certification continues, but partition views under the new hash are ignored with a warning, and batch proofs across shards can fail with `partition_view_unavailable`.
 
 ## API Endpoints
 
@@ -555,7 +585,7 @@ Retrieve all certification requests included in a specific block.
 ```
 
 #### `get_no_deletion_proof`
-Retrieve the global no-deletion proof for the aggregator data structure. **Not implemented yet** — in standalone/child mode this returns a fixed placeholder proof, and in parent mode it returns an error.
+**Not supported.** The aggregator produces no no-deletion proof and answers the method with the JSON-RPC error `-32601` ("get_no_deletion_proof is not supported by this aggregator") in every mode. It never returns a placeholder result: earlier versions returned a fixed value that a client could mistake for a proof.
 
 **Request:**
 ```json
@@ -571,11 +601,9 @@ Retrieve the global no-deletion proof for the aggregator data structure. **Not i
 ```json
 {
   "jsonrpc": "2.0",
-  "result": {
-    "noDeletionProof": {
-      "proof": "6d6f636b5f6e6f5f64656c6574696f6e5f70726f6f66",
-      "createdAt": "1734435600000"
-    }
+  "error": {
+    "code": -32601,
+    "message": "get_no_deletion_proof is not supported by this aggregator"
   },
   "id": 6
 }

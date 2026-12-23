@@ -373,6 +373,12 @@ type BFTConfig struct {
 	KeyConf    *cmdbft.KeyConf                   `mapstructure:"key_conf"`
 	ShardConf  *types.PartitionDescriptionRecord `mapstructure:"shard_conf"`
 	TrustBases []types.RootTrustBaseV1           `mapstructure:"trust_bases"`
+
+	// NextShardConf is the OPTIONAL next configuration of the shard (BFT_NEXT_SHARD_CONF_FILE), the
+	// successor of ShardConf. Certificates committing to either are accepted, so the shard can switch
+	// to it at its epoch start with no restart at that moment. Only its hash is used.
+	NextShardConf *types.PartitionDescriptionRecord `mapstructure:"next_shard_conf"`
+
 	// ConsolidationShards is an OPTIONAL independently pinned topology (every shard with its
 	// admitted configuration hash) which partition view sidecars must additionally match.
 	// It is a stricter policy, not a prerequisite: without it views are authenticated by the
@@ -386,6 +392,9 @@ type BFTConfig struct {
 	BootstrapConnectRetry      int           `mapstructure:"bootstrap_connect_retry"`
 	BootstrapConnectRetryDelay int           `mapstructure:"bootstrap_connect_retry_delay"`
 	StubDelay                  time.Duration `mapstructure:"stub_delay"` // Delay for BFT stub (testing only)
+	// AllowStub is the explicit opt-in (BFT_ALLOW_STUB) a standalone or parent node needs to run with
+	// BFT disabled, that is with the BFT stub, whose certificates are synthetic and unsigned.
+	AllowStub bool `mapstructure:"allow_stub"`
 
 	// HeartbeatInterval how often to perform the inactivity check.
 	HeartbeatInterval time.Duration `mapstructure:"heartbeat_interval"`
@@ -563,6 +572,7 @@ func Load() (*Config, error) {
 
 	config.BFT = BFTConfig{
 		Enabled:                    getEnvBoolOrDefault("BFT_ENABLED", true),
+		AllowStub:                  getEnvBoolOrDefault("BFT_ALLOW_STUB", false),
 		Address:                    getEnvOrDefault("BFT_ADDRESS", "/ip4/0.0.0.0/tcp/9000"),
 		RPCAddress:                 getEnvOrDefault("BFT_RPC_ADDRESS", "http://127.0.0.1:8002"),
 		AnnounceAddresses:          strings.Split(getEnvOrDefault("BFT_ANNOUNCE_ADDRESSES", ""), ","),
@@ -576,6 +586,15 @@ func Load() (*Config, error) {
 		config.BFT.KeyConf = config.Signing.KeyConf
 		if err := loadConf(getEnvOrDefault("BFT_SHARD_CONF_FILE", "bft-config/shard-conf-7_0.json"), &config.BFT.ShardConf); err != nil {
 			return nil, fmt.Errorf("failed to load shard configuration: %w", err)
+		}
+		if f := getEnvOrDefault("BFT_NEXT_SHARD_CONF_FILE", ""); f != "" {
+			if err := loadConf(f, &config.BFT.NextShardConf); err != nil {
+				return nil, fmt.Errorf("failed to load the next shard configuration: %w", err)
+			}
+			if config.BFT.NextShardConf == nil {
+				// A file holding JSON null loads as no configuration and would skip the successor check.
+				return nil, fmt.Errorf("the next shard configuration file %s holds no configuration", f)
+			}
 		}
 		if f := getEnvOrDefault("BFT_CONSOLIDATION_TOPOLOGY_FILE", ""); f != "" {
 			if err := loadConf(f, &config.BFT.ConsolidationShards); err != nil {
@@ -774,6 +793,17 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("BFT shard conf is of partition %d, the aggregation partition is %d", c.BFT.ShardConf.PartitionID, api.AggregationPartitionID)
 	}
 
+	// The next configuration is the successor of the current one: the same network, partition type,
+	// partition and shard, the next epoch, a later epoch start.
+	if c.BFT.Enabled && c.BFT.NextShardConf != nil {
+		if c.BFT.ShardConf == nil {
+			return errors.New("BFT_NEXT_SHARD_CONF_FILE needs BFT_SHARD_CONF_FILE")
+		}
+		if err := c.BFT.NextShardConf.Verify(c.BFT.ShardConf); err != nil {
+			return fmt.Errorf("BFT_NEXT_SHARD_CONF_FILE is not the successor of BFT_SHARD_CONF_FILE: %w", err)
+		}
+	}
+
 	if c.Sharding.Mode == ShardingModeBFTShard {
 		if !c.BFT.Enabled {
 			return errors.New("bft-shard mode requires BFT_ENABLED=true")
@@ -787,6 +817,16 @@ func (c *Config) Validate() error {
 		if c.Sharding.Child.ShardID != 0 {
 			return fmt.Errorf("bft-shard mode must not set SHARDING_CHILD_SHARD_ID (got %d); it is an app-sharding field and has no meaning in bft-shard", c.Sharding.Child.ShardID)
 		}
+	}
+
+	// With BFT disabled, a standalone or parent node certifies every round itself with the BFT stub,
+	// whose certificates are synthetic and unsigned. A node must not run it by accident, for example
+	// through a typo in BFT_ENABLED. A child gets its proofs from the parent and never runs the stub,
+	// and bft-shard mode requires BFT.
+	if !c.BFT.Enabled && !c.BFT.AllowStub &&
+		(c.Sharding.Mode == ShardingModeStandalone || c.Sharding.Mode == ShardingModeParent) {
+		return fmt.Errorf("BFT_ENABLED=false makes this %s node certify its rounds with the BFT stub, which issues "+
+			"synthetic unsigned certificates and is for tests only; set BFT_ALLOW_STUB=true to run it", c.Sharding.Mode)
 	}
 
 	// A non-empty BFT shard ID means a multi-shard partition; only bft-shard
