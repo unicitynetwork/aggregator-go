@@ -1,6 +1,7 @@
 package bft
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/sha256"
@@ -29,6 +30,10 @@ import (
 type ucAuthenticator struct {
 	network types.NetworkID
 	store   TrustBaseStore
+	// shardConfHashes are the configuration hashes this shard's certificates may commit to: the
+	// configured shard configuration and the optional next one (none: unchecked, tests only). A
+	// certificate that commits to another configuration is not this shard's.
+	shardConfHashes [][]byte
 
 	mu    sync.Mutex
 	known map[[sha256.Size]byte]struct{}
@@ -64,6 +69,28 @@ func newUCAuthenticator(network types.NetworkID, store TrustBaseStore) *ucAuthen
 		network: network, store: store, known: map[[sha256.Size]byte]struct{}{},
 		authorities: map[uint64]*authorityEntry{}, ends: map[uint64]uint64{},
 	}
+}
+
+// withShardConfHashes pins the configuration hashes the certificates of this shard may commit to.
+func (a *ucAuthenticator) withShardConfHashes(hashes ...[]byte) *ucAuthenticator {
+	a.shardConfHashes = make([][]byte, len(hashes))
+	for i, h := range hashes {
+		a.shardConfHashes[i] = bytes.Clone(h)
+	}
+	return a
+}
+
+// checkShardConfHash refuses a certificate committing to a configuration hash that is not pinned.
+func (a *ucAuthenticator) checkShardConfHash(h []byte) error {
+	if len(a.shardConfHashes) == 0 {
+		return nil
+	}
+	for _, pinned := range a.shardConfHashes {
+		if bytes.Equal(h, pinned) {
+			return nil
+		}
+	}
+	return fmt.Errorf("invalid shard configuration hash %X, the configured shard configurations are %X", h, a.shardConfHashes)
 }
 
 // ErrEpochNotAdmitted: the epoch is not in the locally admitted trust base history (yet). It is not
@@ -211,6 +238,9 @@ func (o *authOp) verifyUC(uc *types.UnicityCertificate, partition types.Partitio
 	}
 	if uc.UnicitySeal.NetworkID != a.network {
 		return fmt.Errorf("unicity seal is of network %d, configured network is %d", uc.UnicitySeal.NetworkID, a.network)
+	}
+	if err := a.checkShardConfHash(uc.ShardConfHash); err != nil {
+		return fmt.Errorf("invalid unicity certificate: %w", err)
 	}
 	if err := uc.IsValid(partition, shard, nil); err != nil {
 		return fmt.Errorf("invalid unicity certificate: %w", err)
