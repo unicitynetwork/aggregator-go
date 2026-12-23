@@ -37,7 +37,8 @@ func validTestConfig() *Config {
 			CollectMiniBatchSize:       500,
 		},
 		BFT: BFTConfig{
-			Enabled: false,
+			Enabled:   false,
+			AllowStub: true,
 		},
 	}
 }
@@ -291,6 +292,7 @@ func TestConfigValidateSMTBackend(t *testing.T) {
 
 func TestMongoWriteConcernEnvDefaults(t *testing.T) {
 	t.Setenv("BFT_ENABLED", "false")
+	t.Setenv("BFT_ALLOW_STUB", "true")
 	t.Setenv("DISABLE_HIGH_AVAILABILITY", "true")
 	t.Setenv("MONGODB_WRITE_CONCERN", "")
 	t.Setenv("MONGODB_WRITE_JOURNAL", "")
@@ -309,6 +311,7 @@ func TestMongoWriteConcernEnvDefaults(t *testing.T) {
 
 func TestCollectMiniBatchSizeEnv(t *testing.T) {
 	t.Setenv("BFT_ENABLED", "false")
+	t.Setenv("BFT_ALLOW_STUB", "true")
 	t.Setenv("DISABLE_HIGH_AVAILABILITY", "true")
 
 	cfg, err := Load()
@@ -331,6 +334,7 @@ func TestCollectMiniBatchSizeEnv(t *testing.T) {
 
 func TestCommitmentCountEnabledEnv(t *testing.T) {
 	t.Setenv("BFT_ENABLED", "false")
+	t.Setenv("BFT_ALLOW_STUB", "true")
 	t.Setenv("DISABLE_HIGH_AVAILABILITY", "true")
 
 	cfg, err := Load()
@@ -353,6 +357,7 @@ func TestCommitmentCountEnabledEnv(t *testing.T) {
 
 func TestBlockSyncIntervalEnv(t *testing.T) {
 	t.Setenv("BFT_ENABLED", "false")
+	t.Setenv("BFT_ALLOW_STUB", "true")
 	t.Setenv("BLOCK_SYNC_INTERVAL", "250ms")
 
 	cfg, err := Load()
@@ -366,6 +371,7 @@ func TestBlockSyncIntervalEnv(t *testing.T) {
 
 func TestMongoWriteConcernEnvOverrides(t *testing.T) {
 	t.Setenv("BFT_ENABLED", "false")
+	t.Setenv("BFT_ALLOW_STUB", "true")
 	t.Setenv("DISABLE_HIGH_AVAILABILITY", "true")
 	t.Setenv("MONGODB_WRITE_CONCERN", "1")
 	t.Setenv("MONGODB_WRITE_JOURNAL", "false")
@@ -384,6 +390,7 @@ func TestMongoWriteConcernEnvOverrides(t *testing.T) {
 
 func TestSMTEnvParsing(t *testing.T) {
 	t.Setenv("BFT_ENABLED", "false")
+	t.Setenv("BFT_ALLOW_STUB", "true")
 	t.Setenv("DISABLE_HIGH_AVAILABILITY", "true")
 	t.Setenv("SMT_BACKEND", "rocksdb")
 	t.Setenv("SMT_DISK_PATH", "/tmp/aggr-smt")
@@ -422,6 +429,7 @@ func TestRedisSentinelEnvParsing(t *testing.T) {
 	t.Setenv("REDIS_PASSWORD", "datapass")
 
 	t.Setenv("BFT_ENABLED", "false")
+	t.Setenv("BFT_ALLOW_STUB", "true")
 	t.Setenv("DISABLE_HIGH_AVAILABILITY", "true")
 
 	cfg, err := Load()
@@ -449,6 +457,7 @@ func TestRedisSentinelEnvParsing(t *testing.T) {
 
 func TestRedisSentinelDefaults(t *testing.T) {
 	t.Setenv("BFT_ENABLED", "false")
+	t.Setenv("BFT_ALLOW_STUB", "true")
 	t.Setenv("DISABLE_HIGH_AVAILABILITY", "true")
 
 	cfg, err := Load()
@@ -610,6 +619,7 @@ func TestUTBExpectedNetworkIsARangeCheckedNumber(t *testing.T) {
 // Load refuses the value instead of starting with another network.
 func TestLoadRefusesAnUnusableUTBExpectedNetwork(t *testing.T) {
 	t.Setenv("BFT_ENABLED", "false")
+	t.Setenv("BFT_ALLOW_STUB", "true")
 	t.Setenv("DISABLE_HIGH_AVAILABILITY", "true")
 	for _, v := range []string{"65537", "abc"} {
 		t.Setenv("UTB_EXPECTED_NETWORK", v)
@@ -625,4 +635,56 @@ func TestLoadRefusesAnUnusableUTBExpectedNetwork(t *testing.T) {
 	if cfg.UTB.ExpectedNetwork != 5 {
 		t.Fatalf("ExpectedNetwork = %d, want 5", cfg.UTB.ExpectedNetwork)
 	}
+}
+
+// With BFT disabled, a standalone or parent node runs the BFT stub, whose certificates are synthetic and
+// unsigned: it needs the explicit BFT_ALLOW_STUB. A child never runs the stub and needs nothing.
+func TestTheBFTStubNeedsAnExplicitOptIn(t *testing.T) {
+	for _, mode := range []ShardingMode{ShardingModeStandalone, ShardingModeParent} {
+		t.Run(string(mode), func(t *testing.T) {
+			cfg := validTestConfig()
+			cfg.Sharding.Mode = mode
+			cfg.BFT.AllowStub = false
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), "set BFT_ALLOW_STUB=true") {
+				t.Fatalf("Validate() without the opt-in = %v, want the stub refusal naming BFT_ALLOW_STUB", err)
+			}
+			cfg.BFT.AllowStub = true
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("Validate() with the opt-in returned error: %v", err)
+			}
+		})
+	}
+
+	t.Run("child", func(t *testing.T) {
+		cfg := validTestConfig()
+		cfg.Sharding.Mode = ShardingModeChild
+		cfg.Sharding.Child.ParentRpcAddr = "http://localhost:3009"
+		cfg.Sharding.Child.ShardID = 2
+		cfg.Sharding.Child.ParentPollTimeout = time.Second
+		cfg.Sharding.Child.ParentPollInterval = time.Second
+		cfg.BFT.AllowStub = false
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() for a child without the opt-in returned error: %v", err)
+		}
+	})
+
+	// The README's test setup: nothing else is needed.
+	t.Run("environment", func(t *testing.T) {
+		t.Setenv("BFT_ENABLED", "false")
+		for _, value := range []string{"", "false"} {
+			t.Setenv("BFT_ALLOW_STUB", value)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "BFT_ALLOW_STUB") {
+				t.Fatalf("Load with BFT_ALLOW_STUB=%q = %v, want the stub refusal", value, err)
+			}
+		}
+		t.Setenv("BFT_ALLOW_STUB", "true")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load with BFT_ALLOW_STUB=true returned error: %v", err)
+		}
+		if !cfg.BFT.AllowStub {
+			t.Fatal("BFT.AllowStub = false, want true")
+		}
+	})
 }
