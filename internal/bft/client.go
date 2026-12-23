@@ -1312,29 +1312,60 @@ func (c *BFTClientImpl) reconcileRepeatedUC(ctx context.Context, uc *types.Unici
 			return false, fmt.Errorf("failed to recover certified proposal on repeat UC: %w", err)
 		}
 		if recovered {
-			localRoot, localRound, err = c.roundManager.CommittedRoot(ctx)
+			// A session cancelled meanwhile (demotion) is not a fault of the local state.
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			localRoot, localRound, err = c.settledCommittedRoot(ctx)
 			if err != nil {
 				return false, fmt.Errorf("failed to read recovered committed state for repeat UC: %w", err)
 			}
 			if matchesCertifiedState(uc, certifiedRound, localRoot, localRound) {
 				return true, nil
 			}
-			// Storage holds the block as finalized while the SMT is behind it, for example when the disk
-			// backend marked the block finalized and then failed to commit the snapshot. Every later
-			// repeat UC would end here again; a restart replays the finalized block into the SMT.
-			err = fmt.Errorf("%w: repeat UC round %s is finalized in storage, local state is round %v root %x",
-				ErrCertifiedStateMismatch, certifiedRound, localRound, localRoot)
-			c.logger.WithContext(ctx).Error("Recovered certified proposal did not reach the committed state",
-				"ucRound", certifiedRound.String(),
-				"error", err.Error())
-			metrics.BFTErrorsTotal.Inc()
-			c.publishFatalError(ctx, err)
-			return false, err
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if localRound == nil || localRound.Cmp(certifiedRound.Int) < 0 {
+				// Storage holds the block as finalized, but the settled local state is still below it,
+				// for example when the disk backend marked the block finalized and then failed to commit
+				// the snapshot. FinalizeCertifiedProposal does not apply a finalized block again, so every
+				// later repeat UC would end here. A restart replays finalized blocks into the SMT, except
+				// on a single-active RocksDB node whose very first snapshot failed: startup refuses an empty
+				// disk with finalized history, and the node must be seeded from a checkpoint or a synced peer.
+				err = fmt.Errorf("%w: repeat UC round %s is finalized in storage, local state is round %v root %x; "+
+					"a restart replays finalized blocks, but a single-active RocksDB node with no committed block "+
+					"must first be seeded from a checkpoint or a synced peer",
+					ErrCertifiedStateMismatch, certifiedRound, localRound, localRoot)
+				c.logger.WithContext(ctx).Error("Recovered certified proposal did not reach the committed state",
+					"ucRound", certifiedRound.String(),
+					"error", err.Error())
+				metrics.BFTErrorsTotal.Inc()
+				c.publishFatalError(ctx, err)
+				return false, err
+			}
+			// The local state moved past the certified round meanwhile: not a state left behind, so
+			// it is reported as the mismatch below.
 		}
 	}
 
 	return false, fmt.Errorf("%w: repeat UC certifies round %s root %x, local state is round %v root %x",
 		ErrCertifiedStateMismatch, certifiedRound, uc.InputRecord.Hash, localRound, localRoot)
+}
+
+// finalizationLocker is implemented by a round manager whose finalizations commit the SMT under a lock.
+type finalizationLocker interface {
+	FinalizationReadLock() func()
+}
+
+// settledCommittedRoot reads the committed state once no finalization holds the round manager's
+// finalization lock, so a commit that is still running is not taken for a state left behind.
+func (c *BFTClientImpl) settledCommittedRoot(ctx context.Context) ([]byte, *api.BigInt, error) {
+	if locker, ok := c.roundManager.(finalizationLocker); ok {
+		unlock := locker.FinalizationReadLock()
+		defer unlock()
+	}
+	return c.roundManager.CommittedRoot(ctx)
 }
 
 func matchesCertifiedState(uc *types.UnicityCertificate, certifiedRound *api.BigInt, localRoot []byte, localRound *api.BigInt) bool {

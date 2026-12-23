@@ -82,6 +82,11 @@ type stubRoundManager struct {
 	durableAbandonRoot     api.HexBytes
 	durableAbandonCallCnt  int
 	durableAbandonErr      error
+	// afterDurableRecovery runs at the end of FinalizeCertifiedProposal; committedRootHook runs on
+	// every CommittedRoot call (counted from 1) before the state is returned.
+	afterDurableRecovery func()
+	committedRootHook    func(call int)
+	committedRootCallCnt int
 }
 
 func (m *stubRoundManager) FinalizeBlock(ctx context.Context, block *models.Block) error {
@@ -114,7 +119,34 @@ func (m *stubRoundManager) CommittedRoot(context.Context) ([]byte, *api.BigInt, 
 	if m.committedRootRelease != nil {
 		<-m.committedRootRelease
 	}
+	m.committedRootCallCnt++
+	if m.committedRootHook != nil {
+		m.committedRootHook(m.committedRootCallCnt)
+	}
 	return m.committedRoot, m.committedBlock, nil
+}
+
+// lockingStubRoundManager adds the finalization read lock of the real round manager and records
+// which committed state reads happen while it is held.
+type lockingStubRoundManager struct {
+	*stubRoundManager
+	held           bool
+	lockCnt        int
+	readsUnderLock []int
+}
+
+func (m *lockingStubRoundManager) FinalizationReadLock() func() {
+	m.lockCnt++
+	m.held = true
+	return func() { m.held = false }
+}
+
+func (m *lockingStubRoundManager) CommittedRoot(ctx context.Context) ([]byte, *api.BigInt, error) {
+	root, block, err := m.stubRoundManager.CommittedRoot(ctx)
+	if m.held {
+		m.readsUnderLock = append(m.readsUnderLock, m.committedRootCallCnt)
+	}
+	return root, block, err
 }
 
 func (m *stubRoundManager) FinalizeCertifiedProposal(_ context.Context, blockNumber *api.BigInt, rootHash api.HexBytes, unicityCertificate, partitionView api.HexBytes) (bool, error) {
@@ -123,6 +155,9 @@ func (m *stubRoundManager) FinalizeCertifiedProposal(_ context.Context, blockNum
 	m.durableRecoveryRoot = append(api.HexBytes(nil), rootHash...)
 	m.durableRecoveryView = append(api.HexBytes(nil), partitionView...)
 	m.durableRecoveryCert = append(api.HexBytes(nil), unicityCertificate...)
+	if m.afterDurableRecovery != nil {
+		m.afterDurableRecovery()
+	}
 	return m.durableRecovered, m.durableRecoveryErr
 }
 
@@ -775,11 +810,112 @@ func TestBFTClientRepeatUCReportsRecoveredBlockBehindCommittedState(t *testing.T
 	err = client.handleUnicityCertificate(t.Context(), repeated, &certification.TechnicalRecord{Round: 12, Epoch: 1})
 	require.ErrorIs(t, err, ErrCertifiedStateMismatch)
 	require.ErrorContains(t, err, "finalized in storage")
+	require.ErrorContains(t, err, "seeded from a checkpoint or a synced peer")
 	require.Equal(t, 1, rm.durableRecoveryCallCnt)
 	require.Empty(t, rm.startedRounds)
 	require.Same(t, held, client.luc.Load())
 	require.EqualValues(t, 11, client.nextExpectedRound.Load())
 	require.Len(t, fatalEvents, 1)
+}
+
+// A recovery that reports success does not make every later mismatch fatal: a local state that moved
+// past the certified round, or a session cancelled before or during the second read, is a healthy
+// node. Each is refused as before, without a fatal report and without starting a round.
+func TestBFTClientRepeatUCRecoveredMismatchIsFatalOnlyWhenStateStaysBehind(t *testing.T) {
+	previousRoot := bytes.Repeat([]byte{0x31}, api.SiblingSize)
+	root := bytes.Repeat([]byte{0x32}, api.SiblingSize)
+	laterRoot := bytes.Repeat([]byte{0x33}, api.SiblingSize)
+
+	for _, tc := range []struct {
+		name    string
+		arrange func(rm *stubRoundManager, cancel context.CancelFunc)
+		wantErr error
+	}{
+		{
+			name: "the local state moved past the certified round",
+			arrange: func(rm *stubRoundManager, _ context.CancelFunc) {
+				rm.afterDurableRecovery = func() {
+					rm.committedRoot, rm.committedBlock = laterRoot, api.NewBigIntFromUint64(11)
+				}
+			},
+			wantErr: ErrCertifiedStateMismatch,
+		},
+		{
+			name: "the session was cancelled during the recovery",
+			arrange: func(rm *stubRoundManager, cancel context.CancelFunc) {
+				rm.afterDurableRecovery = cancel
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name: "the session was cancelled during the second read",
+			arrange: func(rm *stubRoundManager, cancel context.CancelFunc) {
+				rm.committedRootHook = func(call int) {
+					if call == 2 {
+						cancel()
+					}
+				}
+			},
+			wantErr: context.Canceled,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log, err := logger.New("warn", "json", "", false)
+			require.NoError(t, err)
+			eventBus := events.NewEventBus(log)
+			fatalEvents := eventBus.Subscribe(events.TopicFatalError)
+
+			held := testUnicityCertificate(10, 20, root, previousRoot)
+			repeated := testUnicityCertificate(10, 21, root, previousRoot)
+			rm := &stubRoundManager{committedRoot: previousRoot, committedBlock: api.NewBigIntFromUint64(9), durableRecovered: true}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			tc.arrange(rm, cancel)
+			client := &BFTClientImpl{logger: log, eventBus: eventBus, roundManager: rm}
+			client.status.Store(initializing)
+			client.luc.Store(held)
+			client.lastRootRound.Store(held.GetRootRoundNumber())
+			client.nextExpectedRound.Store(11)
+
+			err = client.handleUnicityCertificate(ctx, repeated, &certification.TechnicalRecord{Round: 12, Epoch: 1})
+			require.ErrorIs(t, err, tc.wantErr)
+			require.NotContains(t, err.Error(), "finalized in storage")
+			require.Equal(t, 1, rm.durableRecoveryCallCnt)
+			require.Empty(t, rm.startedRounds)
+			require.Same(t, held, client.luc.Load())
+			require.EqualValues(t, 11, client.nextExpectedRound.Load())
+			require.Empty(t, fatalEvents)
+			require.False(t, client.finalizationFailed.Load())
+		})
+	}
+}
+
+// The committed state after a recovery is read under the round manager's finalization read lock, so
+// a finalization still committing under that lock is complete before the client compares the state.
+func TestBFTClientRepeatUCReadsRecoveredStateUnderFinalizationLock(t *testing.T) {
+	log, err := logger.New("warn", "json", "", false)
+	require.NoError(t, err)
+
+	previousRoot := bytes.Repeat([]byte{0x31}, api.SiblingSize)
+	root := bytes.Repeat([]byte{0x32}, api.SiblingSize)
+	held := testUnicityCertificate(10, 20, root, previousRoot)
+	repeated := testUnicityCertificate(10, 21, root, previousRoot)
+	base := &stubRoundManager{committedRoot: previousRoot, committedBlock: api.NewBigIntFromUint64(9), durableRecovered: true}
+	base.afterDurableRecovery = func() {
+		base.committedRoot, base.committedBlock = root, api.NewBigIntFromUint64(10)
+	}
+	rm := &lockingStubRoundManager{stubRoundManager: base}
+	client := &BFTClientImpl{logger: log, roundManager: rm}
+	client.status.Store(initializing)
+	client.luc.Store(held)
+	client.lastRootRound.Store(held.GetRootRoundNumber())
+	client.nextExpectedRound.Store(11)
+
+	require.NoError(t, client.handleUnicityCertificate(t.Context(), repeated, &certification.TechnicalRecord{Round: 12, Epoch: 1}))
+	require.Equal(t, 1, rm.lockCnt)
+	require.Equal(t, []int{2}, rm.readsUnderLock, "only the read after the recovery waits for the lock")
+	require.False(t, rm.held)
+	require.Equal(t, []*api.BigInt{api.NewBigIntFromUint64(12)}, base.startedRounds)
 }
 
 func TestBFTClientCanceledFinalizationDoesNotPublishFatal(t *testing.T) {
