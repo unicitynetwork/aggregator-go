@@ -1196,8 +1196,7 @@ func (rm *RoundManager) restoreSmtFromStorage(ctx context.Context) (*api.BigInt,
 	}
 
 	if totalCount == 0 {
-		rm.logger.Info("No SMT nodes found in storage, starting with empty tree")
-		return nil, nil
+		return rm.restoreEmptySmtFromStorage(ctx)
 	}
 
 	rm.logger.Info("Found SMT nodes in storage, starting restoration", "totalNodes", totalCount)
@@ -1303,6 +1302,41 @@ func (rm *RoundManager) restoreSmtFromStorage(ctx context.Context) (*api.BigInt,
 		return nil, fmt.Errorf("failed to commit restored SMT snapshot: %w", err)
 	}
 
+	return latestBlock.Index, nil
+}
+
+// restoreEmptySmtFromStorage starts from the empty tree when storage holds no SMT nodes. Empty
+// rounds store no nodes, so a history of only empty rounds still ends at a finalized block, with
+// the empty root: the committed block number is restored from it, as for a restored tree, so a
+// later certificate for that block finds the local state at its round.
+func (rm *RoundManager) restoreEmptySmtFromStorage(ctx context.Context) (*api.BigInt, error) {
+	latestBlock, err := rm.storage.BlockStorage().GetLatest(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get latest block for empty SMT restoration: %w", err)
+	}
+	emptyRoot, err := rm.smtBackend.RootHashRaw(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get empty SMT root hash: %w", err)
+	}
+	if latestBlock == nil || !bytes.Equal(emptyRoot, latestBlock.RootHash) {
+		rm.logger.Info("No SMT nodes found in storage, starting with empty tree")
+		return nil, nil
+	}
+
+	snapshot, err := rm.smtBackend.CreateSnapshot(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create empty SMT restoration snapshot: %w", err)
+	}
+	defer snapshot.Discard(ctx)
+	if err := snapshot.Commit(ctx, smtbackend.CommitMetadata{BlockNumber: latestBlock.Index, RootHash: latestBlock.RootHash}); err != nil {
+		return nil, fmt.Errorf("failed to commit empty SMT restoration snapshot: %w", err)
+	}
+	if rm.stateTracker != nil {
+		rm.stateTracker.SetLastSyncedBlock(latestBlock.Index.Int)
+	}
+	rm.logger.Info("No SMT nodes found in storage; latest finalized block has the empty root",
+		"latestBlockNumber", latestBlock.Index.String(),
+		"rootHash", latestBlock.RootHash.String())
 	return latestBlock.Index, nil
 }
 

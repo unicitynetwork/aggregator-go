@@ -663,14 +663,16 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 	previousRootRound := c.lastRootRound.Load()
 	previousExpectedRound := c.nextExpectedRound.Load()
 	previousExpectedEpoch := c.nextExpectedEpoch.Load()
-	rollbackInitialization := func() {
-		if !wasInitializing {
-			return
-		}
+	restoreUCState := func() {
 		c.luc.Store(prevLUC)
 		c.lastRootRound.Store(previousRootRound)
 		c.nextExpectedRound.Store(previousExpectedRound)
 		c.nextExpectedEpoch.Store(previousExpectedEpoch)
+	}
+	rollbackInitialization := func() {
+		if wasInitializing {
+			restoreUCState()
+		}
 	}
 	completeInitialization := func() {
 		if wasInitializing {
@@ -712,6 +714,11 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 			"prevRootRound", prevLUC.GetRootRoundNumber(),
 			"newRootRound", uc.GetRootRoundNumber())
 
+		recovered, err := c.reconcileRepeatedUC(ctx, uc)
+		if err != nil {
+			return err
+		}
+
 		if err := c.abandonProposedBlockLocked(ctx, "repeat UC"); err != nil {
 			return err
 		}
@@ -720,7 +727,11 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 		// cleanup succeeds, so a failed cleanup can be retried by the next UC.
 		c.luc.Store(uc)
 		c.lastRootRound.Store(uc.GetRootRoundNumber())
-		c.publishProofMaterial(ctx, uc, proofmaterial.KindRepeat, 0, false)
+		if recovered {
+			c.publishProofMaterial(ctx, uc, proofmaterial.KindFinalized, uc.GetRoundNumber(), true)
+		} else {
+			c.publishProofMaterial(ctx, uc, proofmaterial.KindRepeat, 0, false)
+		}
 
 		// Start new round immediately with the next expected round
 		nextRoundNumber := big.NewInt(0)
@@ -731,7 +742,7 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 		c.logger.WithContext(ctx).Info("Starting new round after repeat UC",
 			"nextRoundNumber", nextRoundNumber.String())
 		if err := c.roundManager.StartNewRound(ctx, api.NewBigInt(nextRoundNumber), referenceTimeFromUC(uc)); err != nil {
-			rollbackInitialization()
+			restoreUCState()
 			return err
 		}
 		completeInitialization()
@@ -1278,6 +1289,93 @@ func (c *BFTClientImpl) finalizeCertifiedDurableProposalLocked(ctx context.Conte
 	if bytes.Equal(localRoot, uc.InputRecord.Hash) {
 		return false, nil
 	}
+	return c.finalizeDurableProposalFromUC(ctx, uc)
+}
+
+// reconcileRepeatedUC ensures a returning leader has the state certified by
+// this UC before it can abandon a proposal or start collecting at a newer time.
+func (c *BFTClientImpl) reconcileRepeatedUC(ctx context.Context, uc *types.UnicityCertificate) (bool, error) {
+	localRoot, localRound, err := c.roundManager.CommittedRoot(ctx)
+	if err != nil {
+		return false, fmt.Errorf("failed to read committed state for repeat UC: %w", err)
+	}
+	certifiedRound := api.NewBigIntFromUint64(uc.GetRoundNumber())
+	if matchesCertifiedState(uc, certifiedRound, localRoot, localRound) {
+		return false, nil
+	}
+
+	// Recover only forward. A conflicting root at the same or a newer
+	// committed height cannot be repaired by replaying the certified leaves.
+	if localRound == nil || localRound.Cmp(certifiedRound.Int) < 0 {
+		recovered, err := c.finalizeDurableProposalFromUC(ctx, uc)
+		if err != nil {
+			return false, fmt.Errorf("failed to recover certified proposal on repeat UC: %w", err)
+		}
+		if recovered {
+			// A session cancelled meanwhile (demotion) is not a fault of the local state.
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			localRoot, localRound, err = c.settledCommittedRoot(ctx)
+			if err != nil {
+				return false, fmt.Errorf("failed to read recovered committed state for repeat UC: %w", err)
+			}
+			if matchesCertifiedState(uc, certifiedRound, localRoot, localRound) {
+				return true, nil
+			}
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if localRound == nil || localRound.Cmp(certifiedRound.Int) < 0 {
+				// Storage holds the block as finalized, but the settled local state is still below it,
+				// for example when the disk backend marked the block finalized and then failed to commit
+				// the snapshot. FinalizeCertifiedProposal does not apply a finalized block again, so every
+				// later repeat UC would end here. A restart replays finalized blocks into the SMT, except
+				// on a single-active RocksDB node whose very first snapshot failed: startup refuses an empty
+				// disk with finalized history, and the node must be seeded from a checkpoint or a synced peer.
+				err = fmt.Errorf("%w: repeat UC round %s is finalized in storage, local state is round %v root %x; "+
+					"a restart replays finalized blocks, but a single-active RocksDB node with no committed block "+
+					"must first be seeded from a checkpoint or a synced peer",
+					ErrCertifiedStateMismatch, certifiedRound, localRound, localRoot)
+				c.logger.WithContext(ctx).Error("Recovered certified proposal did not reach the committed state",
+					"ucRound", certifiedRound.String(),
+					"error", err.Error())
+				metrics.BFTErrorsTotal.Inc()
+				c.publishFatalError(ctx, err)
+				return false, err
+			}
+			// The local state moved past the certified round meanwhile: not a state left behind, so
+			// it is reported as the mismatch below.
+		}
+	}
+
+	return false, fmt.Errorf("%w: repeat UC certifies round %s root %x, local state is round %v root %x",
+		ErrCertifiedStateMismatch, certifiedRound, uc.InputRecord.Hash, localRound, localRoot)
+}
+
+// finalizationLocker is implemented by a round manager whose finalizations commit the SMT under a lock.
+type finalizationLocker interface {
+	FinalizationReadLock() func()
+}
+
+// settledCommittedRoot reads the committed state once no finalization holds the round manager's
+// finalization lock, so a commit that is still running is not taken for a state left behind.
+func (c *BFTClientImpl) settledCommittedRoot(ctx context.Context) ([]byte, *api.BigInt, error) {
+	if locker, ok := c.roundManager.(finalizationLocker); ok {
+		unlock := locker.FinalizationReadLock()
+		defer unlock()
+	}
+	return c.roundManager.CommittedRoot(ctx)
+}
+
+func matchesCertifiedState(uc *types.UnicityCertificate, certifiedRound *api.BigInt, localRoot []byte, localRound *api.BigInt) bool {
+	if uc.GetRoundNumber() == 0 && len(uc.InputRecord.Hash) == 0 && localRound == nil {
+		return true // BFT uses empty bytes for the genesis/no-state root
+	}
+	return localRound != nil && localRound.Cmp(certifiedRound.Int) == 0 && bytes.Equal(localRoot, uc.InputRecord.Hash)
+}
+
+func (c *BFTClientImpl) finalizeDurableProposalFromUC(ctx context.Context, uc *types.UnicityCertificate) (bool, error) {
 	finalizer, ok := c.roundManager.(DurableProposalFinalizer)
 	if !ok {
 		return false, nil
@@ -1289,7 +1387,7 @@ func (c *BFTClientImpl) finalizeCertifiedDurableProposalLocked(ctx context.Conte
 		return false, fmt.Errorf("failed to encode unicity certificate: %w", err)
 	}
 	recovered, err := finalizer.FinalizeCertifiedProposal(ctx,
-		api.NewBigInt(new(big.Int).SetUint64(uc.GetRoundNumber())),
+		api.NewBigIntFromUint64(uc.GetRoundNumber()),
 		api.HexBytes(append([]byte(nil), uc.InputRecord.Hash...)),
 		api.NewHexBytes(ucCbor), c.stagedPartitionView(ucCbor),
 	)
