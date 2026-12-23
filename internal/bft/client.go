@@ -43,6 +43,7 @@ var (
 	ErrInvalidUCSequence       = errors.New("invalid unicity certificate sequence")
 	ErrCertifiedStateMismatch  = errors.New("local committed state does not match latest certified root")
 	ErrBFTClientStopping       = errors.New("BFT client is stopping")
+	ErrBFTFinalizationFailed   = errors.New("BFT processing stopped after fatal finalization failure")
 )
 
 // BFTClientImpl handles communication with the BFT root chain via P2P network
@@ -74,6 +75,8 @@ type (
 		lastRootRound atomic.Uint64
 		// Mutex to ensure sequential UC processing
 		ucProcessingMutex sync.Mutex
+		// Latched before reporting a fatal error to the asynchronous shutdown listener.
+		finalizationFailed atomic.Bool
 
 		msgLoopCancelFn context.CancelFunc
 		msgLoopDone     chan struct{}
@@ -279,6 +282,9 @@ func (c *BFTClientImpl) Start(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if c.finalizationFailed.Load() {
+		return ErrBFTFinalizationFailed
+	}
 	clientStatus := c.status.Load().(status)
 	if clientStatus == stopping {
 		return ErrBFTClientStopping
@@ -483,7 +489,7 @@ func (c *BFTClientImpl) loop(ctx context.Context, bftNetwork *BftNetwork, nodeID
 	heartbeat := time.NewTicker(c.conf.HeartbeatInterval)
 	defer heartbeat.Stop()
 
-	for {
+	for !c.finalizationFailed.Load() {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -503,6 +509,7 @@ func (c *BFTClientImpl) loop(ctx context.Context, bftNetwork *BftNetwork, nodeID
 			}
 		}
 	}
+	return ErrBFTFinalizationFailed
 }
 
 // recoveryDue reports whether an inactivity recovery (handshake and catch-up wake) should run now:
@@ -594,6 +601,10 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 	defer c.ucProcessingMutex.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+
+	if c.finalizationFailed.Load() {
+		return ErrBFTFinalizationFailed
 	}
 
 	c.logger.WithContext(ctx).Debug("Acquired UC processing lock",
@@ -1183,10 +1194,11 @@ func (c *BFTClientImpl) publishSidecarFill(ctx context.Context, uc *types.Unicit
 }
 
 func (c *BFTClientImpl) publishFatalError(ctx context.Context, err error) {
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 		c.logger.WithContext(ctx).Info("Ignoring finalization cancellation during BFT client shutdown")
 		return
 	}
+	c.finalizationFailed.Store(true)
 	if c.eventBus != nil {
 		c.eventBus.Publish(events.TopicFatalError, events.FatalErrorEvent{
 			Source: "bft",
@@ -1428,6 +1440,10 @@ func (c *BFTClientImpl) CertificationRequest(ctx context.Context, block *models.
 	defer c.ucProcessingMutex.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+
+	if c.finalizationFailed.Load() {
+		return ErrBFTFinalizationFailed
 	}
 
 	// The block root is computed for its original block number. If BFT has
