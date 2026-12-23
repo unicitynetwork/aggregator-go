@@ -134,6 +134,68 @@ func TestSameRoundRestartWhileProposalStoredUnsent(t *testing.T) {
 	}
 }
 
+func TestStandaloneStubRestartWithStoredProposalAheadOfWallTime(t *testing.T) {
+	ctx := t.Context()
+	cfg := config.Config{
+		Database:   config.DatabaseConfig{Database: "test_stub_restart"},
+		Processing: config.ProcessingConfig{CollectPhaseDuration: 50 * time.Millisecond, CommitmentStreamBufferSize: 16, MaxCommitmentsPerRound: 1000},
+		Sharding:   config.ShardingConfig{Mode: config.ShardingModeStandalone},
+	}
+	storage := testutil.SetupTestStorage(t, cfg)
+	log := newTestLogger(t)
+	newManager := func(cfg config.Config) (*RoundManager, <-chan events.Event) {
+		t.Helper()
+		bus := events.NewEventBus(log)
+		tree := smt.NewThreadSafeSMT(smt.NewSparseMerkleTree(api.SHA256, api.StateTreeKeyLengthBits))
+		rm, err := NewRoundManager(ctx, &cfg, log, storage.CommitmentQueue(), storage, nil, state.NewSyncStateTracker(), nil, bus, tree, nil)
+		require.NoError(t, err)
+		require.NoError(t, rm.Start(ctx))
+		return rm, bus.Subscribe(events.TopicFatalError)
+	}
+
+	// Fast stub rounds advance the synthetic clock ahead of wall time. Pin
+	// that state directly and hold certification until the first manager stops.
+	number := api.NewBigIntFromUint64(1)
+	ref := uint64(time.Now().Add(time.Hour).Unix())
+	cfg.BFT.StubDelay = time.Hour
+	first, fatal := newManager(cfg)
+	roundCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	require.NoError(t, first.StartNewRound(roundCtx, number, ref))
+	require.Eventually(t, func() bool {
+		_, found, err := first.LoadDurableProposal(ctx, number)
+		return err == nil && found
+	}, 5*time.Second, 10*time.Millisecond)
+	cancel()
+	require.NoError(t, first.Stop(ctx))
+	require.Empty(t, fatal)
+	old, found, err := first.LoadDurableProposal(ctx, number)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, ref, old.ReferenceTime)
+	require.Empty(t, old.UnicityCertificate)
+
+	cfg.BFT.StubDelay = 0
+	second, fatal := newManager(cfg)
+	defer second.Stop(ctx)
+	require.NoError(t, second.Activate(ctx))
+	require.Eventually(t, func() bool {
+		block, err := storage.BlockStorage().GetByNumber(ctx, number)
+		return len(fatal) > 0 || (err == nil && block != nil && block.Finalized)
+	}, 5*time.Second, 10*time.Millisecond)
+	select {
+	case event := <-fatal:
+		t.Fatalf("stub restart stopped the node: %+v", event)
+	default:
+	}
+	block, err := storage.BlockStorage().GetByNumber(ctx, number)
+	require.NoError(t, err)
+	require.NotNil(t, block)
+	require.NotEqual(t, old.ProposalID, block.ProposalID)
+	require.Equal(t, ref+1, block.ReferenceTime)
+	require.NotEmpty(t, block.UnicityCertificate)
+}
+
 func TestSameRoundReplacementPreservesEligibleAndCertifiedRows(t *testing.T) {
 	rm, _, _ := newSameRoundTestManager(t, "test_same_round_protected")
 	const ref = uint64(1755000001)

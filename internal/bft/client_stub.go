@@ -44,20 +44,28 @@ func NewBFTClientStub(logger *logger.Logger, roundManager RoundManager, nextRoun
 
 func (n *BFTClientStub) Start(ctx context.Context) error {
 	n.logger.Info("Starting BFT Client Stub")
+	// Fast rounds can put the stub clock ahead of wall time. Rebuilding
+	// an uncertified proposal requires a strictly later reference time.
+	var earliest uint64
+	if loader, ok := n.roundManager.(DurableProposalLoader); ok {
+		block, found, err := loader.LoadDurableProposal(ctx, n.nextRoundNumber)
+		if err != nil {
+			return fmt.Errorf("loading first stub round %s: %w", n.nextRoundNumber, err)
+		}
+		if found && block != nil && len(block.UnicityCertificate) == 0 {
+			earliest = block.ReferenceTime + 1
+		}
+	}
+
 	stubCtx, cancel := context.WithCancel(ctx)
 	n.mu.Lock()
 	n.ctx = stubCtx
 	n.cancel = cancel
 	n.stopped = false
+	referenceTime := max(n.referenceTime, uint64(time.Now().Unix()), earliest)
+	n.referenceTime = referenceTime
 	n.mu.Unlock()
-	return n.roundManager.StartNewRound(stubCtx, n.nextRoundNumber, n.nextReferenceTime())
-}
-
-// nextReferenceTime returns the reference time the next stub round pins.
-func (n *BFTClientStub) nextReferenceTime() uint64 {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.referenceTime
+	return n.roundManager.StartNewRound(stubCtx, n.nextRoundNumber, referenceTime)
 }
 
 func (n *BFTClientStub) Stop() {
