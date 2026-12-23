@@ -194,7 +194,10 @@ func TestBFTClientCertificationRequestDoesNotRewriteBlockNumber(t *testing.T) {
 		testSealTimestamp,
 	)
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+	// The deadline only stops a regression that waits for initialization from hanging the test.
+	// It must not expire before the round check: the request checks the context again after it
+	// takes the UC processing lock, so a deadline of a millisecond failed on a loaded runner.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	err = client.CertificationRequest(ctx, block)
 
