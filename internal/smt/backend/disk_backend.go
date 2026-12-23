@@ -399,6 +399,8 @@ type DiskSnapshot struct {
 	target   *DiskBackend
 }
 
+func (s *DiskSnapshot) BaseRoot() []byte { return hashBytes(s.snapshot.BaseRoot()) }
+
 func (s *DiskSnapshot) AddLeavesClassified(_ context.Context, inputs []LeafInput) (BatchApplyResult, error) {
 	if s == nil || s.snapshot == nil || s.target == nil {
 		return BatchApplyResult{}, fmt.Errorf("disk SMT snapshot not initialized")

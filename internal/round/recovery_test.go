@@ -178,7 +178,7 @@ func (s *RecoveryTestSuite) TestDuplicateRedisEntriesWaitForFinalization() {
 	require.NoError(t, err)
 	block := models.NewBlock(rm.currentRound.Number, "unicity", 0, "1.0", "test", root, nil, nil, 1000)
 	storeDurableProposalForCurrentRound(t, s.ctx, rm, block)
-	require.NoError(t, rm.AbandonDurableProposal(s.ctx, block.Index, block.RootHash))
+	require.NoError(t, rm.AbandonDurableProposal(s.ctx, block))
 	rm.currentRound.Snapshot.Discard(s.ctx)
 	rm.clearProofPending()
 	deliveries, err = s.commitmentQueue.GetAllPending(s.ctx)
@@ -521,8 +521,24 @@ func (s *RecoveryTestSuite) Test04cEmpty_FinalizeCertifiedEmptyProposal() {
 	require.EqualValues(t, 44, committedBlock.Uint64())
 	require.Equal(t, root, committedRoot)
 
+	// Restart a real manager over the finalized empty history and a fresh backend.
+	require.NoError(t, rm.Stop(s.ctx))
+	restarted, err := NewRoundManager(
+		s.ctx, &cfg, s.testLogger, s.commitmentQueue, s.storage, nil,
+		state.NewSyncStateTracker(), nil, events.NewEventBus(s.testLogger),
+		smt.NewThreadSafeSMT(smt.NewSparseMerkleTree(api.SHA256, api.StateTreeKeyLengthBits)), nil,
+	)
+	require.NoError(t, err)
+	require.NoError(t, restarted.Start(s.ctx))
+	t.Cleanup(func() { require.NoError(t, restarted.Stop(s.ctx)) })
+	restartedRoot, restartedBlock, err := restarted.CommittedRoot(s.ctx)
+	require.NoError(t, err)
+	require.Equal(t, root, restartedRoot)
+	require.NotNil(t, restartedBlock, "empty finalized history must restore the committed height")
+	require.EqualValues(t, 44, restartedBlock.Uint64())
+
 	// a second delivery of the same certificate is a no-op
-	recovered, err = rm.FinalizeCertifiedProposal(s.ctx, block.Index, block.RootHash, proposalUC, nil)
+	recovered, err = restarted.FinalizeCertifiedProposal(s.ctx, block.Index, block.RootHash, proposalUC, nil)
 	require.NoError(t, err)
 	require.True(t, recovered)
 }
@@ -556,7 +572,7 @@ func (s *RecoveryTestSuite) Test04d_AbandonDurableProposalFreesStateIDsForRestag
 	}))
 
 	rm := &RoundManager{storage: s.storage}
-	require.NoError(t, rm.AbandonDurableProposal(s.ctx, block.Index, block.RootHash))
+	require.NoError(t, rm.AbandonDurableProposal(s.ctx, block))
 
 	abandonedBlock, err := getBlockAnyFinalization(s.ctx, s.storage, block.Index)
 	require.NoError(t, err)

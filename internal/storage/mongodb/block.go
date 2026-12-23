@@ -54,7 +54,14 @@ func (bs *BlockStorage) Store(ctx context.Context, block *models.Block) error {
 	if err != nil {
 		return fmt.Errorf("failed to convert block to bson: %w", err)
 	}
-	_, err = bs.collection.InsertOne(ctx, blockBSON)
+	if block.Status == models.FinalityStatusProposed && !block.Finalized {
+		// The same round may be rebuilt after its uncertified proposal was
+		// abandoned. A live or finalized row still conflicts on the unique index.
+		filter := bson.M{"index": blockBSON.Index, "finalized": false, "status": models.FinalityStatusAbandoned}
+		_, err = bs.collection.ReplaceOne(ctx, filter, blockBSON, options.Replace().SetUpsert(true))
+	} else {
+		_, err = bs.collection.InsertOne(ctx, blockBSON)
+	}
 	if err != nil {
 		if mongo.IsDuplicateKeyError(err) {
 			return fmt.Errorf("block already exists: %w", interfaces.ErrDuplicateKey)

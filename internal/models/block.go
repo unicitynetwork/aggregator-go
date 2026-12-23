@@ -19,7 +19,10 @@ type Block struct {
 	RootHash api.HexBytes `json:"rootHash"`
 	// ReferenceTime is the reference time this round's leaves were built under,
 	// pinned when the round started and reported as the input record timestamp.
-	ReferenceTime       uint64         `json:"referenceTime"`
+	ReferenceTime uint64 `json:"referenceTime"`
+	// ProposalBaseRoot is the SMT snapshot root before applying this proposal.
+	// Legacy proposal rows omit it and must be replay-checked before resending.
+	ProposalBaseRoot    api.HexBytes   `json:"-"`
 	PreviousBlockHash   api.HexBytes   `json:"previousBlockHash"`
 	NoDeletionProofHash api.HexBytes   `json:"noDeletionProofHash"`
 	CreatedAt           *api.Timestamp `json:"createdAt"`
@@ -43,6 +46,7 @@ type BlockBSON struct {
 	ForkID              string               `bson:"forkId"`
 	RootHash            string               `bson:"rootHash"`
 	ReferenceTime       uint64               `bson:"referenceTime"`
+	ProposalBaseRoot    string               `bson:"proposalBaseRoot,omitempty"`
 	PreviousBlockHash   string               `bson:"previousBlockHash"`
 	NoDeletionProofHash string               `bson:"noDeletionProofHash,omitempty"`
 	CreatedAt           time.Time            `bson:"createdAt"`
@@ -82,6 +86,7 @@ func (b *Block) ToBSON() (*BlockBSON, error) {
 		ForkID:              b.ForkID,
 		RootHash:            b.RootHash.String(),
 		ReferenceTime:       b.ReferenceTime,
+		ProposalBaseRoot:    b.ProposalBaseRoot.String(),
 		PreviousBlockHash:   b.PreviousBlockHash.String(),
 		NoDeletionProofHash: b.NoDeletionProofHash.String(),
 		CreatedAt:           b.CreatedAt.Time,
@@ -105,6 +110,14 @@ func (bb *BlockBSON) FromBSON() (*Block, error) {
 	rootHash, err := api.NewHexBytesFromString(bb.RootHash)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse rootHash: %w", err)
+	}
+
+	var proposalBaseRoot api.HexBytes
+	if bb.ProposalBaseRoot != "" {
+		proposalBaseRoot, err = api.NewHexBytesFromString(bb.ProposalBaseRoot)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse proposalBaseRoot: %w", err)
+		}
 	}
 
 	previousBlockHash, err := api.NewHexBytesFromString(bb.PreviousBlockHash)
@@ -146,6 +159,7 @@ func (bb *BlockBSON) FromBSON() (*Block, error) {
 		ForkID:              bb.ForkID,
 		RootHash:            rootHash,
 		ReferenceTime:       bb.ReferenceTime,
+		ProposalBaseRoot:    proposalBaseRoot,
 		PreviousBlockHash:   previousBlockHash,
 		NoDeletionProofHash: noDeletionProofHash,
 		CreatedAt:           api.NewTimestamp(bb.CreatedAt),

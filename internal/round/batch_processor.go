@@ -106,6 +106,7 @@ func (rm *RoundManager) proposeBlock(ctx context.Context, round *Round, blockNum
 		"roundNumber", round.Number.String(),
 		"previousState", round.State.String())
 	round.State = RoundStateFinalizing
+	baseRoot := round.proposalBaseRoot
 	rm.roundMutex.Unlock()
 
 	rm.logger.WithContext(ctx).Info("Creating block proposal",
@@ -141,6 +142,9 @@ func (rm *RoundManager) proposeBlock(ctx context.Context, round *Round, blockNum
 
 	switch rm.config.Sharding.Mode {
 	case config.ShardingModeStandalone, config.ShardingModeBFTShard:
+		if len(baseRoot) != api.SiblingSize {
+			return fmt.Errorf("round %s has no snapshot base root", blockNumber.String())
+		}
 		block := models.NewBlock(
 			blockNumber,
 			rm.config.Chain.ID,
@@ -153,6 +157,7 @@ func (rm *RoundManager) proposeBlock(ctx context.Context, round *Round, blockNum
 			round.ReferenceTime,
 		)
 		block.ProposalID = round.ProposalID
+		block.ProposalBaseRoot = baseRoot
 		if err := rm.ensureDurableProposal(ctx, round, block); err != nil {
 			return err
 		}
@@ -165,7 +170,7 @@ func (rm *RoundManager) proposeBlock(ctx context.Context, round *Round, blockNum
 		superseded := rm.currentRound != round
 		rm.roundMutex.RUnlock()
 		if superseded {
-			if err := rm.AbandonDurableProposal(ctx, block.Index, block.RootHash); err != nil {
+			if err := rm.AbandonDurableProposal(ctx, block); err != nil {
 				return fmt.Errorf("failed to abandon superseded durable proposal: %w", err)
 			}
 			return bft.ErrStaleCertificationRound
@@ -176,10 +181,8 @@ func (rm *RoundManager) proposeBlock(ctx context.Context, round *Round, blockNum
 		if err := rm.bftClient.CertificationRequest(ctx, block); err != nil {
 			// A refused proposal must not be resumed later: a stale one is for a round BFT has left,
 			// and one refused for a state mismatch was built on a state other than the certified one.
-			// Its stored parent hash comes from the previous stored block, not from the state its
-			// leaves were applied to, so a later resume could not tell.
 			if errors.Is(err, bft.ErrStaleCertificationRound) || errors.Is(err, bft.ErrCertifiedStateMismatch) {
-				if abandonErr := rm.AbandonDurableProposal(ctx, block.Index, block.RootHash); abandonErr != nil {
+				if abandonErr := rm.AbandonDurableProposal(ctx, block); abandonErr != nil {
 					return fmt.Errorf("failed to abandon refused durable proposal: %w", abandonErr)
 				}
 			}
@@ -323,12 +326,36 @@ func (rm *RoundManager) ensureDurableProposal(ctx context.Context, round *Round,
 	if err != nil {
 		return err
 	}
-	if err := rm.storeProposedBlockAndRecords(ctx, block, records); err != nil {
+	if err := rm.storeProposedBlockAndRecords(ctx, block, records, false); err != nil {
 		if !errors.Is(err, interfaces.ErrDuplicateKey) {
 			return fmt.Errorf("failed to store durable proposal: %w", err)
 		}
-		if _, err := rm.validateStoredDurableProposalBlock(ctx, block); err != nil {
+		// In the direct BFT path the new round's reference time comes from
+		// the authenticated seal. A request at an older time can no longer
+		// certify this round, even if its previous submission was in flight.
+		if rm.config.Sharding.Mode == config.ShardingModeBFTShard || rm.config.Sharding.Mode == config.ShardingModeStandalone {
+			rm.roundMutex.RLock()
+			current := rm.currentRound == round
+			rm.roundMutex.RUnlock()
+			if !current {
+				return bft.ErrStaleCertificationRound
+			}
+			err := rm.storeProposedBlockAndRecords(ctx, block, records, true)
+			if err == nil {
+				return nil
+			}
+			if !errors.Is(err, interfaces.ErrDuplicateKey) {
+				return fmt.Errorf("failed to replace obsolete durable proposal: %w", err)
+			}
+		}
+		existing, err := rm.validateStoredDurableProposalBlock(ctx, block)
+		if err != nil {
 			return err
+		}
+		if existing.Status != models.FinalityStatusProposed || existing.ProposalID != block.ProposalID ||
+			existing.ReferenceTime != block.ReferenceTime || !bytes.Equal(existing.ProposalBaseRoot, block.ProposalBaseRoot) ||
+			!bytes.Equal(existing.PreviousBlockHash, block.PreviousBlockHash) {
+			return fmt.Errorf("stored block %s is not this proposal", block.Index.String())
 		}
 		rm.logger.WithContext(ctx).Info("Durable proposal already exists",
 			"blockNumber", block.Index.String())
@@ -683,11 +710,11 @@ func (rm *RoundManager) FinalizeBlock(ctx context.Context, block *models.Block) 
 	}
 	defer notifyOnce()
 	if existingBlock.Finalized {
-		localRoot, err := rm.smtBackend.RootHashRaw(ctx)
+		matches, err := rm.advanceMatchingFinalizedHeight(ctx, existingBlock)
 		if err != nil {
-			return fmt.Errorf("failed to validate local SMT root for finalized duplicate block %s: %w", block.Index.String(), err)
+			return fmt.Errorf("failed to reconcile finalized duplicate block %s: %w", block.Index.String(), err)
 		}
-		if bytes.Equal(localRoot, block.RootHash) {
+		if matches {
 			if publisher, ok := rm.smtBackend.(smtbackend.ProofViewPublisher); ok {
 				if err := publisher.RefreshPublishedProofView(ctx, block.RootHash); err != nil {
 					return fmt.Errorf("failed to refresh proof view for finalized duplicate block %s: %w", block.Index.String(), err)
@@ -1125,11 +1152,26 @@ func (rm *RoundManager) storeProposedBlockAndRecords(
 	ctx context.Context,
 	block *models.Block,
 	records []*models.AggregatorRecord,
+	replaceOlder bool,
 ) error {
 	block.Finalized = false
 	block.Status = models.FinalityStatusProposed
 
 	return rm.storage.WithTransaction(ctx, func(txCtx context.Context) error {
+		if replaceOlder {
+			old, err := getBlockAnyFinalization(txCtx, rm.storage, block.Index)
+			if err != nil {
+				return err
+			}
+			if old != nil && !old.Finalized && old.Status == models.FinalityStatusProposed &&
+				len(old.UnicityCertificate) == 0 && old.ReferenceTime < block.ReferenceTime {
+				// Replace atomically with deletion of the exact old proposal's
+				// records. A finality or identity change conflicts or refuses.
+				if err := rm.abandonDurableProposal(txCtx, old); err != nil {
+					return err
+				}
+			}
+		}
 		if err := rm.storage.BlockStorage().Store(txCtx, block); err != nil {
 			return fmt.Errorf("failed to store proposed block: %w", err)
 		}

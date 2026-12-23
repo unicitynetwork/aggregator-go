@@ -266,7 +266,7 @@ func TestWithTransaction_TransientError_Retries(t *testing.T) {
 
 	// Channels for coordination
 	firstAttemptStarted := make(chan struct{})
-	firstAttemptFailed := make(chan error, 1)
+	thirdAttemptFailed := make(chan error, 1)
 	blockingTxCommitted := make(chan struct{})
 
 	// Start a blocking transaction that holds a write lock
@@ -296,19 +296,16 @@ func TestWithTransaction_TransientError_Retries(t *testing.T) {
 
 			if attemptNum == 1 {
 				close(firstAttemptStarted)
-				// Try to update - this should fail with write conflict
-				_, err := coll.UpdateOne(txCtx, bson.M{"_id": "conflict"}, bson.M{"$inc": bson.M{"value": 10}})
-				if err != nil {
-					firstAttemptFailed <- err
-					return fmt.Errorf("failed to delete aggregator records by block and proposal: %w", err)
-				}
-				return err
 			}
-
-			// On retry, wait for blocking transaction to be committed
-			<-blockingTxCommitted
 			_, err := coll.UpdateOne(txCtx, bson.M{"_id": "conflict"}, bson.M{"$inc": bson.M{"value": 10}})
-			return err
+			if err != nil && attemptNum == 3 {
+				thirdAttemptFailed <- err
+				<-blockingTxCommitted
+			}
+			if err != nil {
+				return fmt.Errorf("failed to delete aggregator records by block and proposal: %w", err)
+			}
+			return nil
 		})
 	}()
 
@@ -319,13 +316,13 @@ func TestWithTransaction_TransientError_Retries(t *testing.T) {
 		t.Fatal("First attempt didn't start")
 	}
 
-	// Wait for first attempt to fail (should be quick)
+	// Wait for three actual conflicts before releasing the blocker
 	select {
-	case firstErr := <-firstAttemptFailed:
-		t.Logf("First attempt failed with: %v", firstErr)
+	case firstErr := <-thirdAttemptFailed:
+		t.Logf("Third attempt failed with: %v", firstErr)
 		require.Contains(t, firstErr.Error(), "WriteConflict", "Should get write conflict error")
 	case <-time.After(5 * time.Second):
-		t.Fatal("First attempt didn't fail with write conflict")
+		t.Fatal("Third attempt did not fail with write conflict")
 	}
 
 	// Now commit the blocking transaction and signal retry can proceed
@@ -342,7 +339,7 @@ func TestWithTransaction_TransientError_Retries(t *testing.T) {
 
 	finalAttempts := atomic.LoadInt32(&attempts)
 	t.Logf("Transaction completed after %d attempts", finalAttempts)
-	require.Greater(t, finalAttempts, int32(1), "Should have retried at least once")
+	require.GreaterOrEqual(t, finalAttempts, int32(4), "must survive three consecutive write conflicts")
 	require.NoError(t, txErr, "Transaction should eventually succeed")
 
 	// Verify final state
@@ -351,6 +348,42 @@ func TestWithTransaction_TransientError_Retries(t *testing.T) {
 	require.NoError(t, err)
 	// value should be 0 + 1 (from blocking tx) + 10 (from our tx) = 11
 	require.Equal(t, int32(11), doc["value"].(int32))
+}
+
+// A cancelled writer must release its transaction's locks so a successor
+// can store the replacement immediately.
+func TestWithTransactionCanceledWriterReleasesLocks(t *testing.T) {
+	client, db, cleanup := setupTransactionTestDB(t)
+	if cleanup == nil {
+		return
+	}
+	defer cleanup()
+	storage := &Storage{client: client, database: db}
+	ctx := t.Context()
+	coll := db.Collection("test_cancelled_writer")
+	_, err := coll.InsertOne(ctx, bson.M{"_id": "proposal", "value": 0})
+	require.NoError(t, err)
+	cancelled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	err = storage.WithTransaction(cancelled, func(txCtx context.Context) error {
+		_, err := coll.UpdateOne(txCtx, bson.M{"_id": "proposal"}, bson.M{"$inc": bson.M{"value": 1}})
+		if err != nil {
+			return err
+		}
+		cancel()
+		return txCtx.Err()
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	attempts := 0
+	require.NoError(t, storage.WithTransaction(ctx, func(txCtx context.Context) error {
+		attempts++
+		_, err := coll.UpdateOne(txCtx, bson.M{"_id": "proposal"}, bson.M{"$inc": bson.M{"value": 10}})
+		return err
+	}))
+	require.Equal(t, 1, attempts, "cancelled writer must release its lock before returning")
+	var doc bson.M
+	require.NoError(t, coll.FindOne(ctx, bson.M{"_id": "proposal"}).Decode(&doc))
+	require.Equal(t, int32(10), doc["value"])
 }
 
 // TestWithTransaction_UpsertsDontAbort tests that our upsert approach works in transactions
