@@ -87,8 +87,10 @@ This will start:
 ### Basic Usage (Local Development)
 
 ```bash
-# Start MongoDB (if not using Docker)
-mongod --dbpath /your/db/path
+# Start MongoDB (if not using Docker). The aggregator needs it to run as a replica set.
+mongod --dbpath /your/db/path --replSet rs0
+# Once, in another terminal: initiate the single-member replica set
+mongosh --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"localhost:27017"}]})'
 
 # Run with default configuration
 ./bin/aggregator
@@ -106,7 +108,7 @@ The service will start on `http://localhost:3000` by default.
 
 #### Testing without a root chain
 
-For a quick test, a standalone aggregator can run without a root chain above it. The BFT stub then certifies every round itself:
+For a quick test, a standalone aggregator can run without a root chain above it. The BFT stub then certifies every round itself. MongoDB must run as a replica set, as started above:
 
 ```bash
 export MONGODB_URI="mongodb://localhost:27017"
