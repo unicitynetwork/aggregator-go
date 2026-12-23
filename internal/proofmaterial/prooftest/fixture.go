@@ -4,6 +4,7 @@
 package prooftest
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/sha256"
@@ -68,6 +69,16 @@ func New(t testing.TB, bits int, round uint64, stateHash []byte, rootRound uint6
 // NewForPartition is New for an arbitrary partition (validly signed by the same authority): the fixture of a
 // partition which is not the aggregation partition must be refused by every application verifier.
 func NewForPartition(t testing.TB, partition types.PartitionID, bits int, round uint64, stateHash []byte, rootRound uint64) *Fixture {
+	return build(t, partition, bits, round, stateHash, rootRound, nil)
+}
+
+// NewWithShardConfHash is New with the UC's shard committing to the given configuration hash (validly
+// signed by the same authority): certificates of two configurations of one shard.
+func NewWithShardConfHash(t testing.TB, bits int, round uint64, stateHash []byte, rootRound uint64, confHash []byte) *Fixture {
+	return build(t, Partition, bits, round, stateHash, rootRound, confHash)
+}
+
+func build(t testing.TB, partition types.PartitionID, bits int, round uint64, stateHash []byte, rootRound uint64, confHash []byte) *Fixture {
 	scheme := Scheme(bits)
 	order, err := types.CanonicalShardOrder(scheme)
 	require.NoError(t, err)
@@ -89,6 +100,9 @@ func NewForPartition(t testing.TB, partition types.PartitionID, bits int, round 
 		leaf := types.PartitionViewLeafV1{ShardID: id, InputRecord: ir, TRHash: Hash("tr-" + id.String()), ShardConfHash: Hash("conf-" + id.String())}
 		if i == 0 {
 			leaf.TRHash = trHash
+			if confHash != nil {
+				leaf.ShardConfHash = bytes.Clone(confHash)
+			}
 		}
 		confHashes[id.Key()] = leaf.ShardConfHash
 		v.Leaves = append(v.Leaves, leaf)

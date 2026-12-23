@@ -1,3 +1,17 @@
+CHANGELOG ENTRY - 23 Dec 2026
+
+Unicity certificates are checked against the shard configuration.
+
+- The BFT client accepts only certificates that commit to the hash of the configured shard configuration
+  (BFT_SHARD_CONF_FILE). It used to accept a certificate of any configuration of the shard.
+- BFT_NEXT_SHARD_CONF_FILE (optional) names the next configuration, the successor of the current one (the same
+  network, partition type, partition and shard, the next epoch, a later epochStart). Certificates of either are
+  accepted, a certificate of a third configuration is refused, and a next configuration that is not the successor
+  stops the start.
+- Upgrade: nothing to set. To change the shard configuration, restart the nodes one at a time with the new file as
+  BFT_NEXT_SHARD_CONF_FILE before its epochStart, and make it BFT_SHARD_CONF_FILE at the next restart after the switch
+  (README, "Changing the shard configuration"). A node without the new configuration stops at the switch.
+
 CHANGELOG ENTRY - 18 Oct 2026
 
 Non-inclusion verification returns a snapshot result (owner decisions C/D, schema 2).

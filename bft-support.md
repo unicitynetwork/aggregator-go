@@ -83,6 +83,7 @@ The aggregator automatically picks up configuration files from the default locat
 
 - `BFT_KEY_CONF_FILE`: Override path to keys.json
 - `BFT_SHARD_CONF_FILE`: Override path to shard configuration file
+- `BFT_NEXT_SHARD_CONF_FILE`: Optional path to the next shard configuration file, for a configuration change (see "Changing the shard configuration" in the README)
 - `BFT_TRUST_BASE_FILE`: Override path to trust-base.json
 - `BFT_BOOTSTRAP_ADDRESSES`: **Required** - Comma-separated list of bootstrap node addresses
 

@@ -273,7 +273,19 @@ make run
 | `BFT_INACTIVITY_TIMEOUT`            | Duration of inactivity before the BFT client sends a new handshake.                 | `5s`                             |
 | `SIGNING_KEY_FILE`                  | Path to the aggregator's signing key file (`keys.json`); also supplies the BFT key conf. | `""`                             |
 | `BFT_SHARD_CONF_FILE`               | Path to the aggregator shard configuration file.                                    | `bft-config/shard-conf-7_0.json` |
+| `BFT_NEXT_SHARD_CONF_FILE`          | Optional path to the next shard configuration file, the successor of `BFT_SHARD_CONF_FILE`. Certificates of either configuration are accepted; see [Changing the shard configuration](#changing-the-shard-configuration). | `""`                             |
 | `BFT_TRUST_BASE_FILES`              | Comma-separated list of paths to trust base files.                                  | `bft-config/trust-base.json`     |
+
+#### Changing the shard configuration
+
+Every unicity certificate commits to the hash of the shard configuration it was issued under. The aggregator accepts only certificates of its configured shard configuration (`BFT_SHARD_CONF_FILE`) and refuses those of any other. When the root chain switches the shard to a new configuration (the next epoch, from its `epochStart`), the certificates commit to the new hash from then on. A node that does not know the new configuration stops at the switch: it refuses every new certificate until it is restarted with the new file.
+
+To change the configuration without stopping:
+
+1. Before the new configuration's `epochStart`, restart the aggregator nodes one at a time with the new file as `BFT_NEXT_SHARD_CONF_FILE`, keeping the current file as `BFT_SHARD_CONF_FILE`. A node then accepts the certificates of both and follows the switch when it happens.
+2. After the switch, at the next restart of each node, make the new file `BFT_SHARD_CONF_FILE` and unset `BFT_NEXT_SHARD_CONF_FILE`.
+
+The next file must be the successor of the current one: the same network, partition type, partition and shard, the next epoch and a later `epochStart`. Otherwise the aggregator refuses to start. At most two configurations are accepted at a time; a certificate of a third one is refused.
 
 ## API Endpoints
 

@@ -180,11 +180,17 @@ func NewBFTClient(
 		proofStaging:   proofmaterial.NewStaging(proofmaterial.DefaultStagingEntries),
 		published:      map[proofmaterial.Digest]bool{},
 	}
-	confHash, err := conf.ShardConf.Hash(crypto.SHA256)
+	confHashes, err := shardConfHashes(conf)
 	if err != nil {
-		return nil, fmt.Errorf("hashing the shard configuration: %w", err)
+		return nil, err
 	}
-	bftClient.authn.withShardConfHash(confHash)
+	bftClient.authn.withShardConfHashes(confHashes...)
+	if len(confHashes) > 1 {
+		logger.Info("Accepting certificates of the current and the next shard configuration",
+			"epoch", conf.ShardConf.Epoch, "hash", hex.EncodeToString(confHashes[0]),
+			"nextEpoch", conf.NextShardConf.Epoch, "nextEpochStart", conf.NextShardConf.EpochStart,
+			"nextHash", hex.EncodeToString(confHashes[1]))
+	}
 	topo, err := proofTopologyFromConfig(conf)
 	if err != nil {
 		return nil, fmt.Errorf("invalid consolidation topology: %w", err)
@@ -1041,6 +1047,26 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 			"error", err.Error())
 	}
 	return err
+}
+
+// shardConfHashes are the hashes of the configured shard configuration and of the optional next one
+// (BFT_NEXT_SHARD_CONF_FILE). The certificates of this shard must commit to one of them. The next one
+// covers a configuration change: its certificates are accepted from the switch on, with no restart at
+// that moment.
+func shardConfHashes(conf *config.BFTConfig) ([][]byte, error) {
+	current, err := conf.ShardConf.Hash(crypto.SHA256)
+	if err != nil {
+		return nil, fmt.Errorf("hashing the shard configuration: %w", err)
+	}
+	hashes := [][]byte{current}
+	if conf.NextShardConf != nil {
+		next, err := conf.NextShardConf.Hash(crypto.SHA256)
+		if err != nil {
+			return nil, fmt.Errorf("hashing the next shard configuration: %w", err)
+		}
+		hashes = append(hashes, next)
+	}
+	return hashes, nil
 }
 
 // proofTopologyFromConfig derives the OPTIONAL independently pinned topology used to

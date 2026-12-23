@@ -1,7 +1,10 @@
 package config
 
 import (
+	"encoding/json"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -624,5 +627,112 @@ func TestLoadRefusesAnUnusableUTBExpectedNetwork(t *testing.T) {
 	}
 	if cfg.UTB.ExpectedNetwork != 5 {
 		t.Fatalf("ExpectedNetwork = %d, want 5", cfg.UTB.ExpectedNetwork)
+	}
+}
+
+func testShardConf(epoch, epochStart uint64) *bfttypes.PartitionDescriptionRecord {
+	return &bfttypes.PartitionDescriptionRecord{Version: 1, NetworkID: 3, PartitionID: api.AggregationPartitionID,
+		PartitionTypeID: 7, TypeIDLen: 8, UnitIDLen: 256, Epoch: epoch, EpochStart: epochStart}
+}
+
+func validStandaloneBFTTestConfig() *Config {
+	cfg := validTestConfig()
+	cfg.BFT.Enabled = true
+	cfg.BFT.BootstrapAddresses = []string{"/ip4/127.0.0.1/tcp/26662/p2p/16Uiu2HAm6eQMr2sQVbcWZsPPbpc2Su7AnnMVGHpC23PUzGTAATnp"}
+	cfg.BFT.ShardConf = testShardConf(0, 1)
+	return cfg
+}
+
+// The next shard configuration must be the successor of the current one.
+func TestTheNextShardConfigurationMustBeTheSuccessor(t *testing.T) {
+	cfg := validStandaloneBFTTestConfig()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() without a next configuration returned error: %v", err)
+	}
+	cfg.BFT.NextShardConf = testShardConf(1, 100)
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() with the successor returned error: %v", err)
+	}
+
+	for name, mutate := range map[string]func(next *bfttypes.PartitionDescriptionRecord){
+		"same epoch":             func(next *bfttypes.PartitionDescriptionRecord) { next.Epoch = 0 },
+		"epoch skipped":          func(next *bfttypes.PartitionDescriptionRecord) { next.Epoch = 2 },
+		"epoch start not later":  func(next *bfttypes.PartitionDescriptionRecord) { next.EpochStart = 1 },
+		"another network":        func(next *bfttypes.PartitionDescriptionRecord) { next.NetworkID = 4 },
+		"another partition":      func(next *bfttypes.PartitionDescriptionRecord) { next.PartitionID = 8 },
+		"another partition type": func(next *bfttypes.PartitionDescriptionRecord) { next.PartitionTypeID = 8 },
+		"another shard": func(next *bfttypes.PartitionDescriptionRecord) {
+			next.ShardID = shardIDFromHex(t, "0x40")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := validStandaloneBFTTestConfig()
+			cfg.BFT.NextShardConf = testShardConf(1, 100)
+			mutate(cfg.BFT.NextShardConf)
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), "BFT_NEXT_SHARD_CONF_FILE is not the successor") {
+				t.Fatalf("Validate() = %v, want the next configuration refused", err)
+			}
+		})
+	}
+
+	t.Run("without a current configuration", func(t *testing.T) {
+		cfg := validStandaloneBFTTestConfig()
+		cfg.BFT.ShardConf = nil
+		cfg.BFT.NextShardConf = testShardConf(1, 100)
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "BFT_NEXT_SHARD_CONF_FILE needs BFT_SHARD_CONF_FILE") {
+			t.Fatalf("Validate() = %v, want the next configuration refused", err)
+		}
+	})
+}
+
+func writeJSON(t *testing.T, dir, name string, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// BFT_NEXT_SHARD_CONF_FILE is optional; when set, Load reads it and refuses one that is not the successor.
+func TestLoadReadsTheNextShardConfiguration(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("DISABLE_HIGH_AVAILABILITY", "true")
+	t.Setenv("BFT_ENABLED", "true")
+	t.Setenv("BFT_BOOTSTRAP_ADDRESSES", "/ip4/127.0.0.1/tcp/26662/p2p/16Uiu2HAm6eQMr2sQVbcWZsPPbpc2Su7AnnMVGHpC23PUzGTAATnp")
+	t.Setenv("BFT_TRUST_BASE_FILES", writeJSON(t, dir, "trust-base.json", bfttypes.RootTrustBaseV1{Version: 1}))
+	t.Setenv("BFT_SHARD_CONF_FILE", writeJSON(t, dir, "shard-conf-7_0.json", testShardConf(0, 1)))
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load without a next configuration: %v", err)
+	}
+	if cfg.BFT.NextShardConf != nil {
+		t.Fatalf("NextShardConf = %+v, want none", cfg.BFT.NextShardConf)
+	}
+
+	t.Setenv("BFT_NEXT_SHARD_CONF_FILE", writeJSON(t, dir, "shard-conf-7_1.json", testShardConf(1, 100)))
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load with the next configuration: %v", err)
+	}
+	if cfg.BFT.NextShardConf == nil || cfg.BFT.NextShardConf.Epoch != 1 || cfg.BFT.NextShardConf.EpochStart != 100 {
+		t.Fatalf("NextShardConf = %+v, want epoch 1 from epoch start 100", cfg.BFT.NextShardConf)
+	}
+
+	t.Setenv("BFT_NEXT_SHARD_CONF_FILE", writeJSON(t, dir, "shard-conf-7_2.json", testShardConf(2, 200)))
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "BFT_NEXT_SHARD_CONF_FILE is not the successor") {
+		t.Fatalf("Load with a configuration that is not the successor = %v, want it refused", err)
+	}
+
+	t.Setenv("BFT_NEXT_SHARD_CONF_FILE", filepath.Join(dir, "missing.json"))
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "next shard configuration") {
+		t.Fatalf("Load with a missing next configuration file = %v, want it refused", err)
 	}
 }
