@@ -174,9 +174,13 @@ func (rm *RoundManager) proposeBlock(ctx context.Context, round *Round, blockNum
 			"blockNumber", blockNumber.String(),
 			"bftClientType", fmt.Sprintf("%T", rm.bftClient))
 		if err := rm.bftClient.CertificationRequest(ctx, block); err != nil {
-			if errors.Is(err, bft.ErrStaleCertificationRound) {
+			// A refused proposal must not be resumed later: a stale one is for a round BFT has left,
+			// and one refused for a state mismatch was built on a state other than the certified one.
+			// Its stored parent hash comes from the previous stored block, not from the state its
+			// leaves were applied to, so a later resume could not tell.
+			if errors.Is(err, bft.ErrStaleCertificationRound) || errors.Is(err, bft.ErrCertifiedStateMismatch) {
 				if abandonErr := rm.AbandonDurableProposal(ctx, block.Index, block.RootHash); abandonErr != nil {
-					return fmt.Errorf("failed to abandon stale durable proposal: %w", abandonErr)
+					return fmt.Errorf("failed to abandon refused durable proposal: %w", abandonErr)
 				}
 			}
 			rm.logger.WithContext(ctx).Error("Failed to send certification request",

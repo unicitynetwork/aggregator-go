@@ -3,6 +3,7 @@ package round
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math/big"
 	"sync"
 	"testing"
@@ -65,8 +66,10 @@ func (c *recordingBFTClient) snapshot() []recordedBFTProposal {
 	return append([]recordedBFTProposal(nil), c.proposals...)
 }
 
+// staleBFTClient refuses every certification request, with err or else ErrStaleCertificationRound.
 type staleBFTClient struct {
 	called chan struct{}
+	err    error
 }
 
 func (c *staleBFTClient) Start(context.Context) error { return nil }
@@ -79,6 +82,9 @@ func (c *staleBFTClient) CertificationRequest(context.Context, *models.Block) er
 	select {
 	case c.called <- struct{}{}:
 	default:
+	}
+	if c.err != nil {
+		return c.err
 	}
 	return bft.ErrStaleCertificationRound
 }
@@ -485,13 +491,31 @@ func TestStartNewRoundWithSnapshotDoesNotReplayFinalizedRoundHistory(t *testing.
 	require.True(t, pending)
 }
 
-func TestStaleCertificationRequestAbandonsStoredDurableProposal(t *testing.T) {
+// A refused request must not leave its proposal stored for a later resume: a stale round is one BFT
+// has left, and a state mismatch means the proposal was built on a state other than the certified one.
+func TestRefusedCertificationRequestAbandonsStoredDurableProposal(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		database string
+		err      error
+	}{
+		{"stale round", "test_stale_certification_request_abandons_durable_proposal", bft.ErrStaleCertificationRound},
+		{"certified state mismatch", "test_mismatch_certification_request_abandons_durable_proposal",
+			fmt.Errorf("failed to send certification request: %w", fmt.Errorf("%w: local root 01, latest UC root 02", bft.ErrCertifiedStateMismatch))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testRefusedCertificationRequestAbandonsStoredDurableProposal(t, tc.database, tc.err)
+		})
+	}
+}
+
+func testRefusedCertificationRequestAbandonsStoredDurableProposal(t *testing.T, database string, refusal error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	cfg := config.Config{
 		Database: config.DatabaseConfig{
-			Database: "test_stale_certification_request_abandons_durable_proposal",
+			Database: database,
 		},
 		Processing: config.ProcessingConfig{
 			CollectPhaseDuration:       time.Hour,
@@ -517,7 +541,7 @@ func TestStaleCertificationRequestAbandonsStoredDurableProposal(t *testing.T) {
 		nil,
 	)
 	require.NoError(t, err)
-	client := &staleBFTClient{called: make(chan struct{}, 1)}
+	client := &staleBFTClient{called: make(chan struct{}, 1), err: refusal}
 	rm.bftClient = client
 	defer func() {
 		cancel()
@@ -546,7 +570,7 @@ func TestStaleCertificationRequestAbandonsStoredDurableProposal(t *testing.T) {
 	select {
 	case <-client.called:
 	case <-time.After(2 * time.Second):
-		t.Fatal("expected stale BFT client to be called")
+		t.Fatal("expected the refusing BFT client to be called")
 	}
 	require.Eventually(t, func() bool {
 		block, err := getBlockAnyFinalization(ctx, storage, api.NewBigInt(big.NewInt(1)))
