@@ -87,8 +87,10 @@ This will start:
 ### Basic Usage (Local Development)
 
 ```bash
-# Start MongoDB (if not using Docker)
-mongod --dbpath /your/db/path
+# Start MongoDB (if not using Docker). The aggregator needs it to run as a replica set.
+mongod --dbpath /your/db/path --replSet rs0
+# Once, in another terminal: initiate the single-member replica set
+mongosh --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"localhost:27017"}]})'
 
 # Run with default configuration
 ./bin/aggregator
@@ -103,6 +105,19 @@ export LOG_LEVEL="debug"
 The service will start on `http://localhost:3000` by default.
 
 > **⚠️ BFT Configuration Required**: For the aggregator to run properly, BFT configuration is required. This includes setting up BFT configuration files and bootstrap node addresses. See [bft-support.md](bft-support.md) for detailed setup instructions.
+
+#### Testing without a root chain
+
+For a quick test, a standalone aggregator can run without a root chain above it. The BFT stub then certifies every round itself. MongoDB must run as a replica set, as started above:
+
+```bash
+export MONGODB_URI="mongodb://localhost:27017"
+export BFT_ENABLED=false
+export BFT_ALLOW_STUB=true
+./bin/aggregator
+```
+
+> **⚠️ Tests only**: the stub's certificates are synthetic and unsigned, so nothing this node returns is a verifiable proof. Never use it for a real deployment. Without `BFT_ALLOW_STUB=true`, a standalone or parent node with `BFT_ENABLED=false` refuses to start.
 
 ## Configuration
 
@@ -262,7 +277,8 @@ make run
 
 | Variable                            | Description                                                                         | Default                          |
 |-------------------------------------|-------------------------------------------------------------------------------------|----------------------------------|
-| `BFT_ENABLED`                       | Enables or disables the BFT client integration.                                     | `true`                           |
+| `BFT_ENABLED`                       | Enables or disables the BFT client integration. With `false`, a standalone or parent node certifies its rounds with the BFT stub (tests only) and needs `BFT_ALLOW_STUB=true`. | `true`                           |
+| `BFT_ALLOW_STUB`                    | Allows a standalone or parent node to run the BFT stub (`BFT_ENABLED=false`). Its certificates are synthetic and unsigned. A child never runs the stub and does not need it. | `false`                          |
 | `BFT_ADDRESS`                       | The libp2p multiaddress for the BFT client to listen on.                            | `/ip4/0.0.0.0/tcp/9000`          |
 | `BFT_RPC_ADDRESS`                   | The BFT node's RPC API address.                                                     | `http://127.0.0.1:8002`          |
 | `BFT_ANNOUNCE_ADDRESSES`            | Comma-separated list of public callback multi-addresses to announce to other peers. | `""`                             |

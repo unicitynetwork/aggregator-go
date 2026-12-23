@@ -115,6 +115,7 @@ func setupMongoDBAndAggregator(t *testing.T, ctx context.Context) (string, func(
 	os.Setenv("LOG_LEVEL", "warn")
 	os.Setenv("DISABLE_HIGH_AVAILABILITY", "true")
 	os.Setenv("BFT_ENABLED", "false")
+	os.Setenv("BFT_ALLOW_STUB", "true")
 
 	// Load configuration
 	cfg, err := config.Load()
