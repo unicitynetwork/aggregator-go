@@ -690,6 +690,29 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 			c.status.CompareAndSwap(initializing, normal)
 		}
 	}
+	// A repeat can be the first certificate after restart. Its successor may
+	// already be stored under this seal, just as for an ordinary first UC.
+	startInitialRound := func() error {
+		next := api.NewBigIntFromUint64(tr.Round)
+		resumed, err := c.resumeDurableProposalLocked(ctx, next)
+		if err != nil {
+			c.proposedBlock = nil
+			c.resumedDurableProposal = false
+			c.certRequestTime.Store(0)
+			rollbackInitialization()
+			return err
+		}
+		if !resumed {
+			if err := c.roundManager.StartNewRound(ctx, next, referenceTimeFromUC(uc)); err != nil {
+				c.logger.WithContext(ctx).Error("Failed to start first round after initialization",
+					"nextRoundNumber", next.String(), "error", err.Error())
+				rollbackInitialization()
+				return err
+			}
+		}
+		completeInitialization()
+		return nil
+	}
 
 	if prevLUC != nil {
 		// A certificate already moved past is refused before anything below runs, so no state,
@@ -744,19 +767,19 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 			c.publishProofMaterial(ctx, uc, proofmaterial.KindRepeat, 0, false)
 		}
 
-		// Start new round immediately with the next expected round
-		nextRoundNumber := big.NewInt(0)
-		nextRoundNumber.SetUint64(tr.Round)
 		c.nextExpectedRound.Store(tr.Round)
 		c.nextExpectedEpoch.Store(tr.Epoch)
+		if wasInitializing {
+			return startInitialRound()
+		}
 
+		nextRoundNumber := api.NewBigIntFromUint64(tr.Round)
 		c.logger.WithContext(ctx).Info("Starting new round after repeat UC",
 			"nextRoundNumber", nextRoundNumber.String())
-		if err := c.roundManager.StartNewRound(ctx, api.NewBigInt(nextRoundNumber), referenceTimeFromUC(uc)); err != nil {
+		if err := c.roundManager.StartNewRound(ctx, nextRoundNumber, referenceTimeFromUC(uc)); err != nil {
 			restoreUCState()
 			return err
 		}
-		completeInitialization()
 		return nil
 	}
 
@@ -801,30 +824,8 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 			c.logger.WithContext(ctx).Info("Durable proposal finalized from initialization UC",
 				"ucRound", uc.GetRoundNumber(),
 				"nextRoundNumber", nextRoundNumber.String())
-			// continue below: a stored successor proposal is resumed, otherwise a fresh round starts
 		}
-		resumed, err := c.resumeDurableProposalLocked(ctx, api.NewBigInt(nextRoundNumber))
-		if err != nil {
-			c.proposedBlock = nil
-			c.resumedDurableProposal = false
-			c.certRequestTime.Store(0)
-			rollbackInitialization()
-			return err
-		}
-		if resumed {
-			completeInitialization()
-			return nil
-		}
-		err = c.roundManager.StartNewRound(ctx, api.NewBigInt(nextRoundNumber), referenceTimeFromUC(uc))
-		if err != nil {
-			c.logger.WithContext(ctx).Error("Failed to start first round after initialization",
-				"nextRoundNumber", nextRoundNumber.String(),
-				"error", err.Error())
-			rollbackInitialization()
-			return err
-		}
-		completeInitialization()
-		return nil
+		return startInitialRound()
 	}
 
 	// Check if we have a proposed block that matches the UC round

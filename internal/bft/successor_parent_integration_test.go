@@ -193,3 +193,43 @@ func TestInitializationChecksDurableSuccessorBase(t *testing.T) {
 		})
 	}
 }
+
+// Round 2 timed out. The process stored round 3 under the repeat seal and stopped before certification.
+func TestInitializationResumesStoredProposalAfterTimeout(t *testing.T) {
+	const ref = uint64(1755000000)
+	ctx := t.Context()
+	cfg := config.Config{
+		Database:   config.DatabaseConfig{Database: "test_repeat_restart"},
+		Processing: config.ProcessingConfig{CollectPhaseDuration: 100 * time.Millisecond, CommitmentStreamBufferSize: 16, MaxCommitmentsPerRound: 100},
+		Sharding:   config.ShardingConfig{Mode: config.ShardingModeBFTShard},
+	}
+	storage := testutil.SetupTestStorage(t, cfg)
+	log, err := logger.New("warn", "json", "", false)
+	require.NoError(t, err)
+	bus := events.NewEventBus(log)
+	fatal := bus.Subscribe(events.TopicFatalError)
+	tree := smt.NewThreadSafeSMT(smt.NewSparseMerkleTree(api.SHA256, api.StateTreeKeyLengthBits))
+	root := tree.GetRootHashRaw()
+	first := models.NewBlock(api.NewBigIntFromUint64(1), "unicity", 0, "1.0", "test", root, nil, []byte{1}, ref-2)
+	first.Status, first.Finalized = models.FinalityStatusFinalized, true
+	require.NoError(t, storage.BlockStorage().Store(ctx, first))
+	proposal := models.NewBlock(api.NewBigIntFromUint64(3), "unicity", 0, "1.0", "test", root, root, nil, ref)
+	proposal.Status, proposal.ProposalID, proposal.ProposalBaseRoot = models.FinalityStatusProposed, "before-restart", root
+	require.NoError(t, storage.BlockStorage().Store(ctx, proposal))
+
+	rm, err := round.NewRoundManager(ctx, &cfg, log, storage.CommitmentQueue(), storage, nil,
+		state.NewSyncStateTracker(), nil, bus, tree, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rm.Stop(context.Background())) })
+	require.NoError(t, rm.Start(ctx))
+	manager := &successorRoundManager{RoundManager: rm}
+	requests, err := bft.InitializeRepeatWithCapturedRequests(t, log, manager, 1, 3, root)
+	require.NoError(t, err)
+	require.Empty(t, manager.started, "fresh collection would conflict with the stored proposal")
+	require.Len(t, requests, 1)
+	require.NotEmpty(t, requests[0].Signature)
+	require.EqualValues(t, 3, requests[0].InputRecord.RoundNumber)
+	require.Equal(t, ref, requests[0].InputRecord.Timestamp)
+	require.True(t, bytes.Equal(root, requests[0].InputRecord.Hash))
+	require.Empty(t, fatal)
+}

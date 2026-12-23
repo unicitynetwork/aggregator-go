@@ -55,6 +55,17 @@ func DeliverRepeatAfterDemotion(t *testing.T, log *logger.Logger, rm RoundManage
 // InitializeWithCapturedRequests enters the real UC handler and captures signed
 // submissions without sending them to any root.
 func InitializeWithCapturedRequests(t *testing.T, log *logger.Logger, rm RoundManager, height, next uint64, root []byte) ([]*certification.BlockCertificationRequest, error) {
+	return initializeWithCapturedRequests(t, log, rm, height, next, root, nil)
+}
+
+// InitializeRepeatWithCapturedRequests starts with the certificate retained before the timeout.
+func InitializeRepeatWithCapturedRequests(t *testing.T, log *logger.Logger, rm RoundManager, height, next uint64, root []byte) ([]*certification.BlockCertificationRequest, error) {
+	held := testUnicityCertificate(height, 89, root, nil)
+	held.UnicitySeal.Timestamp = testSealTimestamp - 1
+	return initializeWithCapturedRequests(t, log, rm, height, next, root, held)
+}
+
+func initializeWithCapturedRequests(t *testing.T, log *logger.Logger, rm RoundManager, height, next uint64, root []byte, held *types.UnicityCertificate) ([]*certification.BlockCertificationRequest, error) {
 	t.Helper()
 	p := newTestPeer(t)
 	net, err := NewLibP2PNetwork(t.Context(), p, log, DefaultNetworkOptions)
@@ -68,6 +79,8 @@ func InitializeWithCapturedRequests(t *testing.T, log *logger.Logger, rm RoundMa
 		return nil
 	}
 	client.status.Store(initializing)
+	client.luc.Store(held)
+	client.lastRootRound.Store(held.GetRootRoundNumber())
 	err = client.handleUnicityCertificate(t.Context(), testUnicityCertificate(height, 90, root, nil),
 		&certification.TechnicalRecord{Round: next, Epoch: 1})
 	return requests, err
