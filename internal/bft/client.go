@@ -1447,6 +1447,26 @@ func (c *BFTClientImpl) resumeDurableProposalLocked(ctx context.Context, roundNu
 	if block.Index.Cmp(roundNumber.Int) != 0 {
 		return false, fmt.Errorf("durable proposal round mismatch: expected %s, got %s", roundNumber.String(), block.Index.String())
 	}
+	// The request takes PreviousHash from the latest UC and Hash from the stored block, so a
+	// proposal built on another state would be certified as a successor of this one, and its
+	// leaves would never reproduce the certified root. Such a proposal is abandoned and a
+	// fresh round starts instead.
+	if luc := c.luc.Load(); !proposalExtendsCertifiedState(block, luc) {
+		var certifiedRoot []byte
+		if luc != nil && luc.InputRecord != nil {
+			certifiedRoot = luc.InputRecord.Hash
+		}
+		c.logger.WithContext(ctx).Warn("Abandoning durable proposal built on another state",
+			"blockNumber", block.Index.String(),
+			"previousBlockHash", block.PreviousBlockHash.String(),
+			"certifiedRoot", api.HexBytes(certifiedRoot).String())
+		if abandoner, ok := c.roundManager.(DurableProposalAbandoner); ok {
+			if err := abandoner.AbandonDurableProposal(ctx, block.Index, block.RootHash); err != nil {
+				return false, fmt.Errorf("failed to abandon durable proposal %s built on another state: %w", block.Index.String(), err)
+			}
+		}
+		return false, nil
+	}
 
 	c.logger.WithContext(ctx).Info("Resending durable proposal after BFT initialization",
 		"blockNumber", block.Index.String(),
@@ -1459,6 +1479,17 @@ func (c *BFTClientImpl) resumeDurableProposalLocked(ctx context.Context, roundNu
 		return true, fmt.Errorf("failed to resend durable proposal %s: %w", block.Index.String(), err)
 	}
 	return true, nil
+}
+
+// proposalExtendsCertifiedState reports whether a stored proposal was built on the state the
+// latest UC certifies: its parent hash is the certified root. Before any certified block, BFT
+// gives the genesis state as empty bytes and the first proposal has no parent hash, so both are
+// empty and compare equal.
+func proposalExtendsCertifiedState(block *models.Block, luc *types.UnicityCertificate) bool {
+	if luc == nil || luc.InputRecord == nil {
+		return false
+	}
+	return bytes.Equal(block.PreviousBlockHash, luc.InputRecord.Hash)
 }
 
 func (c *BFTClientImpl) sendCertificationRequest(ctx context.Context, rootHash string, roundNumber uint64, referenceTime uint64) error {

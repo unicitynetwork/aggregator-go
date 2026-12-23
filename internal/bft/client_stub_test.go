@@ -1459,6 +1459,25 @@ func TestBFTClientInitializationAfterEmptyRecoveryResumesStoredSuccessor(t *test
 		require.Empty(t, rm.startedRounds, "no fresh round over a stored proposal")
 	})
 
+	t.Run("stored successor of another parent is abandoned", func(t *testing.T) {
+		// Built on another state, for example a round started while the local state was behind. Resuming it would
+		// certify its root as the successor of the certified one, so it is abandoned and a fresh round starts.
+		successor := stored(122, bytes.Repeat([]byte{0x30}, api.SiblingSize))
+		successor.PreviousBlockHash = api.NewHexBytes(bytes.Repeat([]byte{0x40}, api.SiblingSize))
+		client, rm := newClient(map[uint64]*models.Block{121: stored(121, root), 122: successor})
+		require.NoError(t, client.handleUnicityCertificate(t.Context(), uc, tr))
+
+		require.Equal(t, []uint64{121, 122}, rm.loads)
+		require.Equal(t, 1, rm.durableAbandonCallCnt)
+		require.EqualValues(t, 122, rm.durableAbandonBlock.Uint64())
+		require.Equal(t, successor.RootHash, rm.durableAbandonRoot)
+		require.Len(t, rm.startedRounds, 1)
+		require.EqualValues(t, 122, rm.startedRounds[0].Uint64())
+		require.Nil(t, client.proposedBlock)
+		require.False(t, client.resumedDurableProposal)
+		require.Equal(t, normal, client.status.Load().(status))
+	})
+
 	t.Run("no stored successor starts one fresh round", func(t *testing.T) {
 		client, rm := newClient(map[uint64]*models.Block{121: stored(121, root)})
 		require.NoError(t, client.handleUnicityCertificate(t.Context(), uc, tr))
