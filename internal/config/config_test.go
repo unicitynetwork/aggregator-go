@@ -735,4 +735,10 @@ func TestLoadReadsTheNextShardConfiguration(t *testing.T) {
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "next shard configuration") {
 		t.Fatalf("Load with a missing next configuration file = %v, want it refused", err)
 	}
+
+	// JSON null loads as no configuration; it must not pass as "no next configuration".
+	t.Setenv("BFT_NEXT_SHARD_CONF_FILE", writeJSON(t, dir, "null.json", nil))
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "holds no configuration") {
+		t.Fatalf("Load with a next configuration file holding null = %v, want it refused", err)
+	}
 }

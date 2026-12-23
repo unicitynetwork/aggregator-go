@@ -587,6 +587,10 @@ func Load() (*Config, error) {
 			if err := loadConf(f, &config.BFT.NextShardConf); err != nil {
 				return nil, fmt.Errorf("failed to load the next shard configuration: %w", err)
 			}
+			if config.BFT.NextShardConf == nil {
+				// A file holding JSON null loads as no configuration and would skip the successor check.
+				return nil, fmt.Errorf("the next shard configuration file %s holds no configuration", f)
+			}
 		}
 		if f := getEnvOrDefault("BFT_CONSOLIDATION_TOPOLOGY_FILE", ""); f != "" {
 			if err := loadConf(f, &config.BFT.ConsolidationShards); err != nil {

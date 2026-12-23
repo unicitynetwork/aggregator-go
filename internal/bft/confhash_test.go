@@ -1,8 +1,11 @@
 package bft
 
 import (
+	"bytes"
 	"context"
 	"crypto"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -100,4 +103,34 @@ func TestBothSidesOfAShardConfigurationSwitchAreAccepted(t *testing.T) {
 	promoted := node(&config.BFTConfig{ShardConf: next})
 	require.NoError(t, verify(promoted, after))
 	require.ErrorContains(t, verify(promoted, before), "invalid shard configuration hash")
+}
+
+// The operator moves the next file to BFT_SHARD_CONF_FILE once the root certifies under it. Right after
+// the epoch start the root may still answer with a certificate of the current configuration, so the
+// first authenticated certificate of the next one is logged, once.
+func TestTheFirstCertificateOfTheNextShardConfigurationIsLogged(t *testing.T) {
+	current, next := shardConf(0, 1), shardConf(1, 100)
+	newClient := func(conf *config.BFTConfig) (*BFTClientImpl, *bytes.Buffer) {
+		out := &bytes.Buffer{}
+		log := &logger.Logger{Logger: slog.New(slog.NewJSONHandler(out, &slog.HandlerOptions{Level: slog.LevelInfo}))}
+		c, err := NewBFTClient(context.Background(), conf, nil, nil, nil, log, nil)
+		require.NoError(t, err)
+		out.Reset()
+		return c, out
+	}
+	uc := func(conf *types.PartitionDescriptionRecord) *types.UnicityCertificate {
+		return &types.UnicityCertificate{ShardConfHash: confHash(t, conf)}
+	}
+	const line = "First certificate of the next shard configuration authenticated"
+
+	c, out := newClient(&config.BFTConfig{ShardConf: current, NextShardConf: next})
+	c.noteAuthenticated(t.Context(), uc(current))
+	require.NotContains(t, out.String(), line, "a certificate of the current configuration")
+	c.noteAuthenticated(t.Context(), uc(next))
+	c.noteAuthenticated(t.Context(), uc(next))
+	require.Equal(t, 1, strings.Count(out.String(), line), "logged once, on the first certificate of the next configuration")
+
+	c, out = newClient(&config.BFTConfig{ShardConf: current})
+	c.noteAuthenticated(t.Context(), uc(next))
+	require.NotContains(t, out.String(), line, "no next configuration configured")
 }

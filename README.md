@@ -283,9 +283,11 @@ Every unicity certificate commits to the hash of the shard configuration it was 
 To change the configuration without stopping:
 
 1. Before the new configuration's `epochStart`, restart the aggregator nodes one at a time with the new file as `BFT_NEXT_SHARD_CONF_FILE`, keeping the current file as `BFT_SHARD_CONF_FILE`. A node then accepts the certificates of both and follows the switch when it happens.
-2. After the switch, at the next restart of each node, make the new file `BFT_SHARD_CONF_FILE` and unset `BFT_NEXT_SHARD_CONF_FILE`.
+2. After the switch, wait until the nodes have handled a certificate of the new configuration. Each node logs "First certificate of the next shard configuration authenticated" on the first one, at level `info`: with `LOG_LEVEL` `warn` or `error` the line is not shown. From then on, at the next restart of each node, make the new file `BFT_SHARD_CONF_FILE` and unset `BFT_NEXT_SHARD_CONF_FILE`. Reaching `epochStart` is not enough: right after it the root can still answer a handshake with its last certificate, which carries the old hash, and a node restarted with only the new file refuses it and waits in initialization until the next certificate arrives.
 
-The next file must be the successor of the current one: the same network, partition type, partition and shard, the next epoch and a later `epochStart`. Otherwise the aggregator refuses to start. At most two configurations are accepted at a time; a certificate of a third one is refused.
+The next file must be the successor of the current one: the same network, partition type, partition and shard, the next epoch and a later `epochStart`. Otherwise the aggregator refuses to start, as it does when the file holds no configuration (JSON `null`). At most two configurations are accepted at a time; a certificate of a third one is refused.
+
+If `BFT_CONSOLIDATION_TOPOLOGY_FILE` is set, update it in step 2 as well. It pins one configuration hash per shard. Until it names the new hash, certification continues, but partition views under the new hash are ignored with a warning, and batch proofs across shards can fail with `partition_view_unavailable`.
 
 ## API Endpoints
 
