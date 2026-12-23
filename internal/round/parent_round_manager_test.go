@@ -542,6 +542,24 @@ func (suite *ParentRoundManagerTestSuite) TestRestartAfterOnlyEmptyRoundsRestore
 	suite.Require().Equal([]byte(latest.RootHash), root)
 }
 
+func (suite *ParentRoundManagerTestSuite) TestReconstructionRefusesMissingShardStatesUnderANonEmptyRoot() {
+	ctx := context.Background()
+	block := models.NewBlock(api.NewBigIntFromUint64(1), "unicity", 0, "1.0", "test",
+		bytes.Repeat([]byte{0x11}, 32), nil, []byte{1}, 1755000000)
+	block.Status, block.Finalized = models.FinalityStatusFinalized, true
+	suite.Require().NoError(suite.storage.BlockStorage().Store(ctx, block))
+
+	prm, err := NewParentRoundManager(ctx, suite.cfg, suite.logger, suite.storage, nil, suite.eventBus,
+		smt.NewThreadSafeSMT(smt.NewParentSparseMerkleTree(api.SHA256, suite.cfg.Sharding.ShardIDLength)), suite.storage.TrustBaseStorage())
+	suite.Require().NoError(err)
+	defer prm.Stop(ctx)
+	err = prm.reconstructParentSMT(ctx)
+	suite.Require().ErrorContains(err, "root hash mismatch", "no shard states under a non-empty root is a storage fault")
+	_, height, err := prm.CommittedRoot(ctx)
+	suite.Require().NoError(err)
+	suite.Require().Nil(height, "no committed height is set")
+}
+
 func TestParentRoundManagerSuite(t *testing.T) {
 	suite.Run(t, new(ParentRoundManagerTestSuite))
 }
