@@ -60,6 +60,7 @@ func TestBFTClientStartFailureReturnsToIdleAndCanRetry(t *testing.T) {
 type stubRoundManager struct {
 	finalizedBlocks        []*models.Block
 	finalizeBlockCallCnt   int
+	finalizeBlockErr       error
 	startedReferenceTimes  []uint64
 	startedRounds          []*api.BigInt
 	committedRoot          []byte
@@ -85,6 +86,9 @@ type stubRoundManager struct {
 
 func (m *stubRoundManager) FinalizeBlock(ctx context.Context, block *models.Block) error {
 	m.finalizeBlockCallCnt++
+	if m.finalizeBlockErr != nil {
+		return m.finalizeBlockErr
+	}
 	m.finalizedBlocks = append(m.finalizedBlocks, block)
 	return nil
 }
@@ -794,6 +798,39 @@ func TestBFTClientCanceledFinalizationDoesNotPublishFatal(t *testing.T) {
 		t.Fatalf("unexpected fatal event during intentional cancellation: %#v", event)
 	default:
 	}
+}
+
+func TestBFTClientFatalFinalizationBlocksBufferedRepeat(t *testing.T) {
+	log, err := logger.New("warn", "json", "", false)
+	require.NoError(t, err)
+	eventBus := events.NewEventBus(log)
+	fatalEvents := eventBus.Subscribe(events.TopicFatalError)
+
+	previousRoot := bytes.Repeat([]byte{0x41}, api.SiblingSize)
+	certifiedRoot := bytes.Repeat([]byte{0x42}, api.SiblingSize)
+	previous := testUnicityCertificate(9, 20, previousRoot, nil)
+	certified := testUnicityCertificate(10, 21, certifiedRoot, previousRoot)
+	repeated := testUnicityCertificate(10, 22, certifiedRoot, previousRoot)
+	proposal := &models.Block{Index: api.NewBigIntFromUint64(10), RootHash: certifiedRoot, Status: models.FinalityStatusProposed}
+	failure := errors.New("Mongo failed before finalization")
+	rm := &stubRoundManager{finalizeBlockErr: failure}
+	client := &BFTClientImpl{logger: log, eventBus: eventBus, roundManager: rm, proposedBlock: proposal}
+	client.status.Store(normal)
+	client.luc.Store(previous)
+
+	// Leave the shutdown event unread while the next response is processed.
+	buffered := make(chan *types.UnicityCertificate, 2)
+	buffered <- certified
+	buffered <- repeated
+	require.ErrorIs(t, client.handleUnicityCertificate(t.Context(), <-buffered,
+		&certification.TechnicalRecord{Round: 11, Epoch: 1}), failure)
+	require.ErrorIs(t, client.handleUnicityCertificate(t.Context(), <-buffered,
+		&certification.TechnicalRecord{Round: 12, Epoch: 1}), ErrBFTFinalizationFailed)
+	require.Same(t, proposal, client.proposedBlock)
+	require.Same(t, certified, client.luc.Load())
+	require.Zero(t, rm.durableAbandonCallCnt)
+	require.Empty(t, rm.startedRounds)
+	require.Len(t, fatalEvents, 1)
 }
 
 func TestBFTClientCancellationDoesNotHideUnrelatedFatalError(t *testing.T) {
