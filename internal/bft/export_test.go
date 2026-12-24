@@ -14,6 +14,9 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/models"
 )
 
+// TestSealTimestamp is the seal timestamp of the certificates delivered by the helpers below.
+const TestSealTimestamp = uint64(testSealTimestamp)
+
 // DeliverRepeatAfterDemotion exercises the real UC handler and Stop without a
 // P2P session. The external test supplies a round manager backed by storage.
 func DeliverRepeatAfterDemotion(t *testing.T, log *logger.Logger, rm RoundManager, block *models.Block, finalizing <-chan struct{}, repeatTime uint64) error {
@@ -67,6 +70,23 @@ func InitializeRepeatWithCapturedRequests(t *testing.T, log *logger.Logger, rm R
 
 func initializeWithCapturedRequests(t *testing.T, log *logger.Logger, rm RoundManager, height, next uint64, root []byte, held *types.UnicityCertificate) ([]*certification.BlockCertificationRequest, error) {
 	t.Helper()
+	requests, _, err := initializeAndCertify(t, log, rm, height, next, root, held)
+	return requests, err
+}
+
+// InitializeAndCertifyResent initializes from the certificate of the round height and, when that sends a
+// request again, delivers the certificate for it.
+func InitializeAndCertifyResent(t *testing.T, log *logger.Logger, rm RoundManager, height uint64, root []byte) ([]*certification.BlockCertificationRequest, error) {
+	t.Helper()
+	requests, certify, err := initializeAndCertify(t, log, rm, height, height+1, root, nil)
+	if err != nil || len(requests) == 0 {
+		return requests, err
+	}
+	return requests, certify(requests[0])
+}
+
+func initializeAndCertify(t *testing.T, log *logger.Logger, rm RoundManager, height, next uint64, root []byte, held *types.UnicityCertificate) ([]*certification.BlockCertificationRequest, func(*certification.BlockCertificationRequest) error, error) {
+	t.Helper()
 	p := newTestPeer(t)
 	net, err := NewLibP2PNetwork(t.Context(), p, log, DefaultNetworkOptions)
 	require.NoError(t, err)
@@ -83,5 +103,11 @@ func initializeWithCapturedRequests(t *testing.T, log *logger.Logger, rm RoundMa
 	client.lastRootRound.Store(held.GetRootRoundNumber())
 	err = client.handleUnicityCertificate(t.Context(), testUnicityCertificate(height, 90, root, nil),
 		&certification.TechnicalRecord{Round: next, Epoch: 1})
-	return requests, err
+	certify := func(req *certification.BlockCertificationRequest) error {
+		uc := testUnicityCertificate(req.InputRecord.RoundNumber, 91, req.InputRecord.Hash, req.InputRecord.PreviousHash)
+		uc.InputRecord.Timestamp = req.InputRecord.Timestamp
+		uc.UnicitySeal.Timestamp = req.InputRecord.Timestamp + 1
+		return client.handleUnicityCertificate(t.Context(), uc, &certification.TechnicalRecord{Round: req.InputRecord.RoundNumber + 1, Epoch: 1})
+	}
+	return requests, certify, err
 }

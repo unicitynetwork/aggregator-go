@@ -3,7 +3,6 @@ package round
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
@@ -45,6 +44,7 @@ type ParentRound struct {
 
 	// SMT snapshot for this round - allows accumulating shard changes before committing
 	Snapshot *smt.ThreadSafeSmtSnapshot
+	BaseRoot api.HexBytes // Root of the snapshot before the shard updates of this round
 
 	// Store processed data for persistence during FinalizeBlock
 	ProcessedShardUpdates map[int]*models.ShardRootUpdate // Shard updates that were actually processed into the parent SMT
@@ -67,6 +67,7 @@ type ParentRoundManager struct {
 
 	// Round management
 	currentRound *ParentRound
+	earlyUpdates map[int]*models.ShardRootUpdate // submitted while the activation has no round yet
 	roundMutex   sync.RWMutex
 	stopChan     chan struct{}
 	wg           sync.WaitGroup
@@ -79,6 +80,10 @@ type ParentRoundManager struct {
 	totalShardUpdates int64
 
 	ready atomic.Bool
+	// behindCertified is set while proposals are refused because the local state is not the certified one.
+	behindCertified atomic.Bool
+	// proposalMutex orders the writes of stored proposals.
+	proposalMutex sync.Mutex
 
 	// referenceTime is the BFT seal timestamp the next round will pin; see
 	// RoundManager.referenceTime.
@@ -202,8 +207,17 @@ func (prm *ParentRoundManager) SubmitShardRoot(ctx context.Context, update *mode
 	prm.roundMutex.Lock()
 	defer prm.roundMutex.Unlock()
 
-	if prm.currentRound == nil {
+	if prm.activeCtx == nil {
 		return fmt.Errorf("no active round to accept shard root update")
+	}
+	if prm.currentRound == nil {
+		// A stored proposal was sent again after a restart. The next round starts with its certificate.
+		if prm.earlyUpdates == nil {
+			prm.earlyUpdates = make(map[int]*models.ShardRootUpdate)
+		}
+		prm.earlyUpdates[update.ShardID] = update
+		prm.totalShardUpdates++
+		return nil
 	}
 
 	shardKey := update.ShardID
@@ -289,7 +303,13 @@ func (prm *ParentRoundManager) beginRound(ctx context.Context, roundNumber *api.
 		}
 	}
 
+	for shardKey, update := range prm.earlyUpdates {
+		shardUpdates[shardKey] = update
+	}
+	prm.earlyUpdates = nil
+
 	roundCtx, cancel := context.WithCancel(prm.activeCtx)
+	snapshot := prm.parentSMT.CreateSnapshot()
 	round := &ParentRound{
 		Number:        roundNumber,
 		StartTime:     now,
@@ -299,7 +319,8 @@ func (prm *ParentRoundManager) beginRound(ctx context.Context, roundNumber *api.
 		ctx:           roundCtx,
 		cancel:        cancel,
 		ShardUpdates:  shardUpdates,
-		Snapshot:      prm.parentSMT.CreateSnapshot(), // Create SMT snapshot for this round
+		Snapshot:      snapshot,
+		BaseRoot:      snapshot.GetRootHashRaw(),
 	}
 	prm.currentRound = round
 	prm.roundWG.Add(1)
@@ -374,16 +395,8 @@ func (prm *ParentRoundManager) processRound(ctx context.Context, round *ParentRo
 		prm.logger.WithContext(ctx).Info("Empty parent round, using current SMT root hash",
 			"rootHash", parentRootHash.String())
 	} else {
-		leaves := make([]*smt.Leaf, 0, len(round.ProcessedShardUpdates))
-		for _, update := range round.ProcessedShardUpdates {
-			path := update.GetPath()
-
-			leaf := smt.NewLeaf(path, update.RootHash)
-			leaves = append(leaves, leaf)
-		}
-
 		smtStart := time.Now()
-		if _, err := round.Snapshot.AddLeaves(leaves); err != nil {
+		if _, err := round.Snapshot.AddLeaves(shardLeaves(round.ProcessedShardUpdates)); err != nil {
 			metrics.SMTAddLeavesDuration.Observe(time.Since(smtStart).Seconds())
 			return fmt.Errorf("failed to add shard leaves to parent SMT snapshot: %w", err)
 		}
@@ -432,6 +445,10 @@ func (prm *ParentRoundManager) processRound(ctx context.Context, round *ParentRo
 		nil,
 		round.ReferenceTime,
 	)
+	block.ProposalBaseRoot = round.BaseRoot
+	if err := prm.storeProposal(ctx, block, round.ProcessedShardUpdates); err != nil {
+		return err
+	}
 
 	// The certificate can arrive, and the block be finalized, before CertificationRequest returns.
 	// Everything FinalizeBlock reads is set before that.
@@ -448,7 +465,9 @@ func (prm *ParentRoundManager) processRound(ctx context.Context, round *ParentRo
 		prepStart = startTime
 	}
 	metrics.RoundPreparationDuration.Observe(time.Since(prepStart).Seconds())
-	if err := prm.bftClient.CertificationRequest(ctx, block); err != nil {
+	err := prm.bftClient.CertificationRequest(ctx, block)
+	prm.noteCertifiedState(ctx, err)
+	if err != nil {
 		prm.logger.WithContext(ctx).Error("Failed to send certification request",
 			"roundNumber", round.Number.String(),
 			"error", err.Error())
@@ -497,9 +516,34 @@ func (prm *ParentRoundManager) CommittedRoot(ctx context.Context) ([]byte, *api.
 	return state.RootHash, state.BlockNumber, nil
 }
 
-// IsReady reports whether the parent round manager is ready to accept shard roots.
+// IsReady reports whether the parent round manager is ready to accept shard roots. It is not while its
+// state is not the certified one, since it cannot certify them.
 func (prm *ParentRoundManager) IsReady() bool {
-	return prm.ready.Load()
+	return prm.ready.Load() && !prm.behindCertified.Load()
+}
+
+// BehindCertifiedState reports whether the parent lacks the shard updates behind the certified root.
+func (prm *ParentRoundManager) BehindCertifiedState() bool {
+	return prm.behindCertified.Load()
+}
+
+// noteCertifiedState records whether a certification request was refused because the local state is not
+// the certified one. That does not pass by itself: the shard updates behind the certified root are not
+// in storage.
+func (prm *ParentRoundManager) noteCertifiedState(ctx context.Context, requestErr error) {
+	switch {
+	case errors.Is(requestErr, bft.ErrCertifiedStateMismatch):
+		prm.setBehindCertified(ctx, requestErr)
+	case requestErr == nil:
+		prm.behindCertified.Store(false)
+	}
+}
+
+func (prm *ParentRoundManager) setBehindCertified(ctx context.Context, reason error) {
+	if !prm.behindCertified.Swap(true) {
+		prm.logger.WithContext(ctx).Error("Parent state is not the certified one, the parent is not ready",
+			"error", reason.Error())
+	}
 }
 
 // FinalizationReadLock is a no-op for parent mode (no SMT/block finalize race).
@@ -537,6 +581,7 @@ func (prm *ParentRoundManager) GetProofCacheStats() (pending int, records int, b
 func (prm *ParentRoundManager) Activate(ctx context.Context) error {
 	prm.logger.WithContext(ctx).Info("Activating parent round manager")
 	prm.ready.Store(false)
+	prm.behindCertified.Store(false)
 
 	prm.roundMutex.RLock()
 	alreadyActive := prm.activeCancel != nil
@@ -604,6 +649,16 @@ func (prm *ParentRoundManager) Activate(ctx context.Context) error {
 	// The real BFT client has started the first round from the certificate that initialized it.
 	// Without it, start the round here.
 	if !prm.config.BFT.Enabled {
+		// The stub certifies a proposal only while it handles the request, so a stored one is obsolete.
+		left, found, err := prm.LoadDurableProposal(ctx, nextRoundNumber)
+		if err != nil {
+			return err
+		}
+		if found {
+			if err := prm.AbandonDurableProposal(ctx, left); err != nil {
+				return fmt.Errorf("failed to abandon parent proposal %s: %w", nextRoundNumber.String(), err)
+			}
+		}
 		roundActiveCtx, round, err := prm.beginRound(ctx, nextRoundNumber, prm.lastReferenceTime())
 		if err != nil {
 			return fmt.Errorf("failed to start initial round: %w", err)
@@ -634,6 +689,7 @@ func (prm *ParentRoundManager) Deactivate(ctx context.Context) error {
 	prm.activeCancel = nil
 	prm.activeCtx = nil
 	prm.currentRound = nil
+	prm.earlyUpdates = nil
 	prm.roundMutex.Unlock()
 
 	if activeCancel != nil {
@@ -700,40 +756,8 @@ func (prm *ParentRoundManager) FinalizeBlock(ctx context.Context, block *models.
 	}
 	prm.roundMutex.RUnlock()
 
-	// Build SMT nodes from shard updates (outside transaction)
-	var smtNodes []*models.SmtNode
-	if len(processedShardUpdates) > 0 {
-		smtNodes = make([]*models.SmtNode, 0, len(processedShardUpdates))
-		for _, update := range processedShardUpdates {
-			bytes := make([]byte, 4)
-			binary.BigEndian.PutUint32(bytes, uint32(update.ShardID))
-			smtNode := models.NewSmtNode(api.NewHexBytes(bytes), update.RootHash)
-			smtNodes = append(smtNodes, smtNode)
-		}
-	}
-
-	// Use transaction to atomically store shard states and block together
-	// This prevents root hash mismatch if crash occurs between operations
-	block.Finalized = true
-	if err := prm.storage.WithTransaction(ctx, func(txCtx context.Context) error {
-		if len(smtNodes) > 0 {
-			if err := prm.storage.SmtStorage().UpsertBatch(txCtx, smtNodes); err != nil {
-				return fmt.Errorf("failed to upsert shard states: %w", err)
-			}
-		}
-		if err := prm.storage.BlockStorage().Store(txCtx, block); err != nil {
-			return fmt.Errorf("failed to store parent block: %w", err)
-		}
-		return nil
-	}); err != nil {
-		return fmt.Errorf("failed to finalize parent block transaction: %w", err)
-	}
-
-	if len(smtNodes) > 0 {
-		prm.logger.WithContext(ctx).Info("Updated current shard states in storage",
-			"blockNumber", block.Index.String(),
-			"shardCount", len(processedShardUpdates),
-			"shardIDs", getShardIDs(processedShardUpdates))
+	if err := prm.storeFinalizedBlock(ctx, block, processedShardUpdates); err != nil {
+		return err
 	}
 
 	if snapshot != nil {
@@ -785,56 +809,6 @@ func (prm *ParentRoundManager) FinalizeBlock(ctx context.Context, block *models.
 	}
 
 	return nil
-}
-
-// FinalizeCertifiedProposal finalizes an empty round that was certified while this node did not hold
-// its proposal, for example because it restarted before the certificate arrived. A parent stores a
-// block only when it finalizes it, so the block is rebuilt from the certificate: with the certified
-// root equal to the committed one, no shard update is missing. A certified root that differs cannot
-// be recovered here, since the shard updates behind it are not stored, and is reported as not recovered.
-func (prm *ParentRoundManager) FinalizeCertifiedProposal(ctx context.Context, blockNumber *api.BigInt, rootHash api.HexBytes, unicityCertificate, partitionView api.HexBytes) (bool, error) {
-	committedRoot, committedNumber, err := prm.CommittedRoot(ctx)
-	if err != nil {
-		return false, fmt.Errorf("failed to read committed parent state: %w", err)
-	}
-	if !bytes.Equal(committedRoot, rootHash) || (committedNumber != nil && committedNumber.Cmp(blockNumber.Int) >= 0) {
-		return false, nil
-	}
-
-	var uc types.UnicityCertificate
-	if err := types.Cbor.Unmarshal(unicityCertificate, &uc); err != nil {
-		return false, fmt.Errorf("failed to decode unicity certificate of round %s: %w", blockNumber.String(), err)
-	}
-	if uc.InputRecord == nil {
-		return false, fmt.Errorf("unicity certificate of round %s has no input record", blockNumber.String())
-	}
-	block := models.NewBlock(blockNumber, prm.config.Chain.ID, 0, prm.config.Chain.Version, prm.config.Chain.ForkID,
-		rootHash, api.HexBytes(uc.InputRecord.PreviousHash), unicityCertificate, uc.InputRecord.Timestamp)
-	block.PartitionView = partitionView
-	block.Finalized = true
-	if err := prm.storage.BlockStorage().Store(ctx, block); err != nil {
-		if !errors.Is(err, interfaces.ErrDuplicateKey) {
-			return false, fmt.Errorf("failed to store certified empty parent block %s: %w", blockNumber.String(), err)
-		}
-		// Another node finalized the round after this one read its state. Keep its block.
-		stored, err := prm.storage.BlockStorage().GetByNumber(ctx, blockNumber)
-		if err != nil {
-			return false, fmt.Errorf("failed to get stored parent block %s: %w", blockNumber.String(), err)
-		}
-		if stored == nil {
-			return false, fmt.Errorf("stored parent block %s is not finalized", blockNumber.String())
-		}
-		if !bytes.Equal(stored.RootHash, rootHash) {
-			return false, fmt.Errorf("stored parent block %s root %s does not match certified root %s",
-				blockNumber.String(), stored.RootHash.String(), rootHash.String())
-		}
-	}
-
-	prm.smtBackend.SetCommittedBlockNumber(blockNumber)
-	metrics.SetBlockHeight(blockNumber.Int)
-	prm.logger.WithContext(ctx).Info("Finalized certified empty parent round from its certificate",
-		"blockNumber", blockNumber.String())
-	return true, nil
 }
 
 func (prm *ParentRoundManager) reconstructParentSMT(ctx context.Context) error {

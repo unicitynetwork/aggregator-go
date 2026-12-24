@@ -157,6 +157,12 @@ type (
 		ValidateDurableProposal(ctx context.Context, block *models.Block, baseRoot []byte) (bool, error)
 	}
 
+	// EmptyRoundFinalizer is implemented by a round manager whose FinalizeCertifiedProposal needs only
+	// the certificate to finalize a round with an unchanged root, and no stored proposal.
+	EmptyRoundFinalizer interface {
+		FinalizesEmptyRoundsFromCertificate() bool
+	}
+
 	// FinalizedRoundChecker reports whether storage holds the block for a round as finalized with the given root.
 	FinalizedRoundChecker interface {
 		IsFinalizedWithRoot(ctx context.Context, blockNumber *api.BigInt, rootHash api.HexBytes) (bool, error)
@@ -1351,10 +1357,12 @@ func (c *BFTClientImpl) finalizeCertifiedDurableProposalLocked(ctx context.Conte
 		if localBlockNumber != nil && localBlockNumber.Cmp(round.Int) >= 0 {
 			return false, nil
 		}
+		if finalizer, ok := c.roundManager.(EmptyRoundFinalizer); ok && finalizer.FinalizesEmptyRoundsFromCertificate() {
+			return c.finalizeDurableProposalFromUC(ctx, uc)
+		}
 		loader, ok := c.roundManager.(DurableProposalLoader)
 		if !ok {
-			// A parent stores no proposals. Its finalizer rebuilds the empty block from the certificate.
-			return c.finalizeDurableProposalFromUC(ctx, uc)
+			return false, nil
 		}
 		block, found, err := loader.LoadDurableProposal(ctx, round)
 		if err != nil {

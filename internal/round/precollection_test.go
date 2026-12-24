@@ -1102,6 +1102,7 @@ func TestChildRound_ParentProofTimeoutIsRetriable(t *testing.T) {
 	block, err := storage.BlockStorage().GetByNumber(ctx, api.NewBigInt(big.NewInt(1)))
 	require.NoError(t, err)
 	assert.Nil(t, block, "block should not be finalized before proof is released")
+	assert.Greater(t, rootClient.inner.SubmissionCount(), 1, "a parent that has restarted needs the root again")
 
 	close(rootClient.releaseProof)
 

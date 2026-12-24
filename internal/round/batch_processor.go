@@ -228,9 +228,14 @@ func (rm *RoundManager) proposeBlock(ctx context.Context, round *Round, blockNum
 				break
 			}
 			if errors.Is(err, ErrParentProofPollTimeout) {
-				rm.logger.WithContext(ctx).Warn("Parent shard proof poll timed out, continuing to poll",
+				rm.logger.WithContext(ctx).Warn("Parent shard proof poll timed out, submitting the root again",
 					"rootHash", rootHash.String(),
 					"timeout", rm.config.Sharding.Child.ParentPollTimeout)
+				// A parent that restarts loses the roots it has accepted and not yet proposed. For one
+				// that still has this root, the same root again changes nothing.
+				if err := rm.submitShardRootWithRetry(ctx, request); err != nil {
+					return fmt.Errorf("failed to submit root hash to parent shard again: %w", err)
+				}
 				continue
 			}
 			return fmt.Errorf("failed to poll for parent shard inclusion proof: %w", err)
