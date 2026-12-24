@@ -352,6 +352,14 @@ func (rm *RoundManager) ensureDurableProposal(ctx context.Context, round *Round,
 		if err != nil {
 			return err
 		}
+		if rm.config.Sharding.Mode == config.ShardingModeChild {
+			// The parent has already certified this root, and a restarted child has a new proposal ID for
+			// it. FinalizeBlock takes over the ID of the stored block.
+			rm.logger.WithContext(ctx).Info("Block with the certified root is already stored",
+				"blockNumber", block.Index.String(),
+				"status", existing.Status)
+			return nil
+		}
 		if existing.Status != models.FinalityStatusProposed || existing.ProposalID != block.ProposalID ||
 			existing.ReferenceTime != block.ReferenceTime || !bytes.Equal(existing.ProposalBaseRoot, block.ProposalBaseRoot) ||
 			!bytes.Equal(existing.PreviousBlockHash, block.PreviousBlockHash) {

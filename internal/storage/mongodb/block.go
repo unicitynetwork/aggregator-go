@@ -490,6 +490,14 @@ func (bs *BlockStorage) GetUnfinalized(ctx context.Context) ([]*models.Block, er
 // the UC, so a stored view can only belong to the stored UC bytes.
 func certificateUpdate(block *models.Block, set bson.M) bson.M {
 	set["unicityCertificate"] = block.UnicityCertificate.String()
+	if fragment := block.ParentFragment; fragment != nil {
+		// A child block holds one parent proof: the fragment leads to the root of this certificate.
+		set["parentFragment"] = models.ParentFragmentBSON{
+			CertificateBytes: fragment.CertificateBytes,
+			ShardLeafValue:   fragment.ShardLeafValue,
+		}
+		set["parentBlockNumber"] = block.ParentBlockNumber
+	}
 	update := bson.M{}
 	if len(block.PartitionView) > 0 {
 		set["partitionView"] = block.PartitionView.String()

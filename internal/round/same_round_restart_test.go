@@ -293,3 +293,51 @@ func TestEmptyRoundFinalizedElsewhereAdvancesHeight(t *testing.T) {
 		})
 	}
 }
+
+// A child stops after it has stored a block and before it marks it as finalizing. After the restart it
+// builds the same root under a new proposal ID and gets a parent proof for it. It must finalize the
+// stored block.
+func TestRestartedChildFinalizesItsStoredBlock(t *testing.T) {
+	rm, _, _ := newSameRoundTestManager(t, "test_child_stored_block")
+	rm.config.Sharding.Mode = config.ShardingModeChild
+	ctx := t.Context()
+	const ref = uint64(1755000001)
+	number := api.NewBigIntFromUint64(1)
+	root, _, err := rm.CommittedRoot(ctx)
+	require.NoError(t, err)
+	var proofs byte
+	propose := func(proposalID string, blockRoot []byte) (*models.Block, error) {
+		snapshot, err := rm.smtBackend.CreateSnapshot(ctx)
+		require.NoError(t, err)
+		rm.currentRound = &Round{Number: number, ReferenceTime: ref, ProposalID: proposalID, Snapshot: snapshot}
+		// Every restart gets a new parent proof.
+		proofs++
+		block := models.NewBlock(number, "unicity", 0, "1.0", "test", blockRoot, nil, []byte{proofs}, ref)
+		block.ParentFragment = &api.ParentInclusionFragment{CertificateBytes: append(make([]byte, api.BitmapSize), bytes.Repeat([]byte{proofs}, api.SiblingSize)...), ShardLeafValue: blockRoot}
+		block.ParentBlockNumber = uint64(proofs)
+		block.ProposalID = proposalID
+		return block, rm.ensureDurableProposal(ctx, rm.currentRound, block)
+	}
+	_, err = propose("before the restart", root)
+	require.NoError(t, err)
+	_, err = propose("another root", bytes.Repeat([]byte{7}, api.SiblingSize))
+	require.ErrorContains(t, err, "root mismatch")
+
+	block, err := propose("after the restart", root)
+	require.NoError(t, err)
+	require.NoError(t, rm.FinalizeBlock(ctx, block))
+	stored, err := rm.storage.BlockStorage().GetByNumber(ctx, number)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	require.Equal(t, "before the restart", stored.ProposalID)
+	require.Equal(t, block.UnicityCertificate, stored.UnicityCertificate, "the certificate and the fragment are of one proof")
+	require.Equal(t, block.ParentFragment, stored.ParentFragment)
+	require.Equal(t, block.ParentBlockNumber, stored.ParentBlockNumber)
+
+	duplicate, err := propose("after it was finalized", root)
+	require.NoError(t, err)
+	require.NoError(t, rm.FinalizeBlock(ctx, duplicate))
+	again, err := rm.storage.BlockStorage().GetByNumber(ctx, number)
+	require.NoError(t, err)
+	require.Equal(t, stored, again, "a finalized block is kept")
+}

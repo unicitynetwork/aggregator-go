@@ -1537,7 +1537,15 @@ func (c *BFTClientImpl) resumeDurableProposalLocked(ctx context.Context, roundNu
 		// backend to catch up. Do not abandon it solely because we are behind.
 		return false, err
 	}
-	valid := proposalExtendsCertifiedState(block, luc, baseRoot) && block.ReferenceTime == referenceTimeFromUC(luc)
+	valid := proposalExtendsCertifiedState(block, luc, baseRoot)
+	if valid && block.ReferenceTime > referenceTimeFromUC(luc) {
+		// The proposal was built on a later seal of the same state, so this certificate comes from a root
+		// node that lags behind. The proposal may already be certified: keep it, and stay uninitialized
+		// until a handshake brings the later certificate.
+		return false, fmt.Errorf("stored proposal %s has reference time %d, the certificate is older with seal time %d",
+			block.Index.String(), block.ReferenceTime, referenceTimeFromUC(luc))
+	}
+	valid = valid && block.ReferenceTime == referenceTimeFromUC(luc)
 	if valid && len(block.ProposalBaseRoot) == 0 {
 		validator, ok := c.roundManager.(DurableProposalValidator)
 		if !ok {
