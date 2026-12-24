@@ -504,6 +504,34 @@ func TestBFTClientInitializationResendsDurableProposal(t *testing.T) {
 	require.Zero(t, client.nextExpectedRound.Load())
 }
 
+// A root node that lags behind answers with an older seal of the state the stored proposal extends. The
+// proposal may be certified by now, so it is kept, and the client waits for a later certificate.
+func TestBFTClientInitializationKeepsProposalNewerThanTheCertificate(t *testing.T) {
+	log, err := logger.New("warn", "json", "", false)
+	require.NoError(t, err)
+	root := bytes.Repeat([]byte{0x10}, api.SiblingSize)
+	proposal := models.NewBlock(api.NewBigIntFromUint64(12), "unicity", 0, "1.0", "mainnet",
+		bytes.Repeat([]byte{0x20}, api.SiblingSize), root, nil, testSealTimestamp+1)
+	proposal.Status = models.FinalityStatusProposed
+	rm := &stubRoundManager{committedRoot: root, committedBlock: api.NewBigIntFromUint64(11), durableLoadedBlock: proposal, durableLoadFound: true}
+	client := &BFTClientImpl{logger: log, roundManager: rm}
+	client.status.Store(initializing)
+	tr := &certification.TechnicalRecord{Round: 12, Epoch: 1}
+
+	err = client.handleUnicityCertificate(t.Context(), testUnicityCertificate(11, 21, root, nil), tr)
+	require.ErrorContains(t, err, "the certificate is older")
+	require.Zero(t, rm.durableAbandonCallCnt)
+	require.Empty(t, rm.startedRounds)
+	require.Equal(t, initializing, client.status.Load().(status))
+	require.Nil(t, client.luc.Load())
+
+	// The later certificate is the one the proposal was built on: it is sent again.
+	later := testUnicityCertificate(11, 22, root, nil)
+	later.UnicitySeal.Timestamp = testSealTimestamp + 1
+	require.ErrorContains(t, client.handleUnicityCertificate(t.Context(), later, tr), "BFT client network is not initialized")
+	require.Zero(t, rm.durableAbandonCallCnt)
+}
+
 func TestBFTClientInitializationFinalizesCertifiedDurableProposalBeforeStartingNextRound(t *testing.T) {
 	log, err := logger.New("warn", "json", "", false)
 	require.NoError(t, err)
