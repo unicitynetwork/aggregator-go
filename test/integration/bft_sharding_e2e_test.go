@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -43,6 +44,7 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/service"
 	"github.com/unicitynetwork/aggregator-go/internal/smt"
 	"github.com/unicitynetwork/aggregator-go/internal/storage"
+	"github.com/unicitynetwork/aggregator-go/internal/storage/interfaces"
 	"github.com/unicitynetwork/aggregator-go/internal/testutil"
 	"github.com/unicitynetwork/aggregator-go/internal/testutil/mongotest"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
@@ -482,6 +484,7 @@ type bftAggregatorOpts struct {
 	keys            *shardKeys
 	trustBase       bfttypes.RootTrustBase
 	bootstrapAddr   string
+	mode            config.ShardingMode // default: bft-shard
 }
 
 type bftAggregator struct {
@@ -510,6 +513,10 @@ func startBFTShardAggregator(ctx context.Context, t *testing.T, opts bftAggregat
 		},
 	}
 
+	mode := opts.mode
+	if mode == "" {
+		mode = config.ShardingModeBFTShard
+	}
 	cfg := &config.Config{
 		Server: config.ServerConfig{
 			Host: "localhost", Port: opts.port,
@@ -553,8 +560,9 @@ func startBFTShardAggregator(ctx context.Context, t *testing.T, opts bftAggregat
 			RedisMaxStreamLength:   100000,
 		},
 		Sharding: config.ShardingConfig{
-			Mode:          config.ShardingModeBFTShard,
-			ShardIDLength: 1,
+			Mode:                       mode,
+			ShardIDLength:              1,
+			ParentCollectPhaseDuration: 200 * time.Millisecond, // parent mode only
 		},
 	}
 	require.NoError(t, cfg.Validate())
@@ -567,6 +575,9 @@ func startBFTShardAggregator(ctx context.Context, t *testing.T, opts bftAggregat
 
 	eventBus := events.NewEventBus(log)
 	smtInstance := smt.NewSparseMerkleTree(api.SHA256, api.StateTreeKeyLengthBits)
+	if mode == config.ShardingModeParent {
+		smtInstance = smt.NewParentSparseMerkleTree(api.SHA256, cfg.Sharding.ShardIDLength)
+	}
 	threadSafeSmt := smt.NewThreadSafeSMT(smtInstance)
 
 	mgr, err := round.NewManager(
@@ -578,7 +589,9 @@ func startBFTShardAggregator(ctx context.Context, t *testing.T, opts bftAggregat
 	require.NoError(t, err)
 
 	// Seed epoch 0 trust base for the real BFT client.
-	require.NoError(t, stor.TrustBaseStorage().Store(aggCtx, tb))
+	if err := stor.TrustBaseStorage().Store(aggCtx, tb); !errors.Is(err, interfaces.ErrTrustBaseAlreadyExists) { // stored before a restart
+		require.NoError(t, err)
+	}
 
 	require.NoError(t, mgr.Start(aggCtx))
 	require.NoError(t, mgr.Activate(aggCtx))
