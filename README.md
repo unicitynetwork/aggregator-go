@@ -287,6 +287,7 @@ make run
 | `BFT_BOOTSTRAP_CONNECT_RETRY_DELAY` | Delay between bootstrap connection retries (in seconds).                            | `5`                              |
 | `BFT_HEARTBEAT_INTERVAL`            | How often the BFT client checks for inactivity.                                     | `1s`                             |
 | `BFT_INACTIVITY_TIMEOUT`            | Duration of inactivity before the BFT client sends a new handshake.                 | `5s`                             |
+| `BFT_RESEND_CERTIFICATION_REQUEST`  | Send a certification request that may have been lost again, at most every 5 s and 10 times, when the root chain repeats the held certificate and still waits for the round. | `false` |
 | `SIGNING_KEY_FILE`                  | Path to the aggregator's signing key file (`keys.json`); also supplies the BFT key conf. | `""`                             |
 | `BFT_SHARD_CONF_FILE`               | Path to the aggregator shard configuration file.                                    | `bft-config/shard-conf-7_0.json` |
 | `BFT_NEXT_SHARD_CONF_FILE`          | Optional path to the next shard configuration file, the successor of `BFT_SHARD_CONF_FILE`. Certificates of either configuration are accepted; see [Changing the shard configuration](#changing-the-shard-configuration). | `""`                             |
