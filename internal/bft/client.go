@@ -1353,7 +1353,8 @@ func (c *BFTClientImpl) finalizeCertifiedDurableProposalLocked(ctx context.Conte
 		}
 		loader, ok := c.roundManager.(DurableProposalLoader)
 		if !ok {
-			return false, nil
+			// A parent stores no proposals. Its finalizer rebuilds the empty block from the certificate.
+			return c.finalizeDurableProposalFromUC(ctx, uc)
 		}
 		block, found, err := loader.LoadDurableProposal(ctx, round)
 		if err != nil {
