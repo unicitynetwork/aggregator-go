@@ -1,3 +1,11 @@
+CHANGELOG ENTRY - 24 Dec 2026
+
+The proof test vectors also cover trust base v2 authorities.
+
+- testdata/authorities/v2 holds every authority of the non-inclusion and uc-consolidation corpora as a trust base v2
+  bundle; manifest.json maps the version 1 trust bases to them. Every vector has the same expected result under either.
+- Both corpora are unchanged, so consumers of the version 1 trust bases need nothing.
+
 CHANGELOG ENTRY - 23 Dec 2026
 
 Unicity certificates are checked against the shard configuration.
