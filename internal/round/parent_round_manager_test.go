@@ -560,6 +560,36 @@ func (suite *ParentRoundManagerTestSuite) TestReconstructionRefusesMissingShardS
 	suite.Require().Nil(height, "no committed height is set")
 }
 
+// The root chain moves to the next round number when a round times out, so the block just before a
+// proposal may not exist. The proposal must then name the latest finalized block as its parent: the
+// BFT client refuses one whose parent is not the certified root.
+func (suite *ParentRoundManagerTestSuite) TestProposalAfterSkippedRoundExtendsTheLatestFinalizedBlock() {
+	ctx := context.Background()
+	tree := smt.NewThreadSafeSMT(smt.NewParentSparseMerkleTree(api.SHA256, suite.cfg.Sharding.ShardIDLength))
+	finalized := models.NewBlock(api.NewBigIntFromUint64(1), "unicity", 0, "1.0", "test",
+		api.HexBytes(tree.GetRootHashRaw()), nil, []byte{1}, 1755000000)
+	finalized.Status, finalized.Finalized = models.FinalityStatusFinalized, true
+	suite.Require().NoError(suite.storage.BlockStorage().Store(ctx, finalized))
+
+	prm, err := NewParentRoundManager(ctx, suite.cfg, suite.logger, suite.storage, nil, suite.eventBus, tree, suite.storage.TrustBaseStorage())
+	suite.Require().NoError(err)
+	defer prm.Stop(ctx)
+	client := newRecordingBFTClient()
+	prm.bftClient = client
+
+	for _, number := range []uint64{2, 3} { // round 2 is never finalized
+		suite.Require().NoError(prm.processRound(ctx, &ParentRound{
+			Number:    api.NewBigIntFromUint64(number),
+			Snapshot:  prm.parentSMT.CreateSnapshot(),
+			StartTime: time.Now(),
+		}))
+	}
+	suite.Require().Len(client.proposals, 2)
+	for _, proposal := range client.proposals {
+		suite.Require().Equal([]byte(finalized.RootHash), proposal.parentRootHash, "parent of proposal %d", proposal.blockNumber)
+	}
+}
+
 func TestParentRoundManagerSuite(t *testing.T) {
 	suite.Run(t, new(ParentRoundManagerTestSuite))
 }

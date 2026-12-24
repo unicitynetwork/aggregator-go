@@ -398,6 +398,17 @@ func (prm *ParentRoundManager) processRound(ctx context.Context, round *ParentRo
 		if err != nil {
 			return fmt.Errorf("failed to get previous block %s: %w", prevBlockNumber.String(), err)
 		}
+		if prevBlock == nil {
+			// A round that timed out leaves a gap in the block numbers: the proposal
+			// extends the latest finalized block.
+			latestBlock, err := prm.storage.BlockStorage().GetLatest(ctx)
+			if err != nil {
+				return fmt.Errorf("failed to get latest block: %w", err)
+			}
+			if latestBlock != nil && latestBlock.Index.Cmp(round.Number.Int) < 0 {
+				prevBlock = latestBlock
+			}
+		}
 		if prevBlock != nil {
 			previousBlockHash = prevBlock.RootHash
 		}
