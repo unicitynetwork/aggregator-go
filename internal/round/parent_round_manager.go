@@ -84,6 +84,9 @@ type ParentRoundManager struct {
 	behindCertified atomic.Bool
 	// proposalMutex orders the writes of stored proposals.
 	proposalMutex sync.Mutex
+	// snapshotMutex is held while leaves are added to a snapshot of parentSMT and while one is committed.
+	// Adding leaves reads the root of parentSMT, and a certificate can commit another snapshot meanwhile.
+	snapshotMutex sync.Mutex
 
 	// referenceTime is the BFT seal timestamp the next round will pin; see
 	// RoundManager.referenceTime.
@@ -396,7 +399,7 @@ func (prm *ParentRoundManager) processRound(ctx context.Context, round *ParentRo
 			"rootHash", parentRootHash.String())
 	} else {
 		smtStart := time.Now()
-		if _, err := round.Snapshot.AddLeaves(shardLeaves(round.ProcessedShardUpdates)); err != nil {
+		if err := prm.addShardLeaves(round.Snapshot, round.ProcessedShardUpdates); err != nil {
 			metrics.SMTAddLeavesDuration.Observe(time.Since(smtStart).Seconds())
 			return fmt.Errorf("failed to add shard leaves to parent SMT snapshot: %w", err)
 		}
@@ -756,6 +759,19 @@ func (prm *ParentRoundManager) FinalizeBlock(ctx context.Context, block *models.
 	}
 	prm.roundMutex.RUnlock()
 
+	if processedShardUpdates == nil || round.Number.Cmp(block.Index.Int) != 0 {
+		// The round is gone, for example because the parent is being deactivated. Its shard updates are
+		// in the stored proposal.
+		recovered, err := prm.FinalizeCertifiedProposal(ctx, block.Index, block.RootHash, block.UnicityCertificate, block.PartitionView)
+		if err != nil {
+			return fmt.Errorf("failed to finalize parent block %s without its round: %w", block.Index.String(), err)
+		}
+		if !recovered {
+			return fmt.Errorf("cannot finalize parent block %s without its round", block.Index.String())
+		}
+		return nil
+	}
+
 	if err := prm.storeFinalizedBlock(ctx, block, processedShardUpdates); err != nil {
 		return err
 	}
@@ -764,7 +780,7 @@ func (prm *ParentRoundManager) FinalizeBlock(ctx context.Context, block *models.
 		prm.logger.WithContext(ctx).Info("Committing parent SMT snapshot to main tree after successful block storage",
 			"blockNumber", block.Index.String())
 
-		snapshot.Commit(prm.parentSMT)
+		prm.commitSnapshot(snapshot)
 		prm.smtBackend.SetCommittedBlockNumber(block.Index)
 
 		prm.logger.WithContext(ctx).Info("Successfully committed parent SMT snapshot to main tree",

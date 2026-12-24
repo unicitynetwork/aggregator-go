@@ -65,6 +65,7 @@ func TestRestartedParentRecoversShardUpdates(t *testing.T) {
 		wantBehind  bool
 		forked      bool // round 1 is committed with a root other than the certified one
 		wrongUpdate bool
+		badShardID  bool
 		wantNext    uint64 // the round started when nothing is recovered; 3 by default
 		wantErr     string
 	}{
@@ -75,6 +76,7 @@ func TestRestartedParentRecoversShardUpdates(t *testing.T) {
 		{name: "proposal was not stored", certified: 2, noProposal: true, wantBehind: true},
 		{name: "committed round has another root", certified: 1, forked: true, noProposal: true, wantBehind: true, wantNext: 2},
 		{name: "uncertified proposal does not lead to its root", certified: 1, wrongUpdate: true, wantNext: 2},
+		{name: "uncertified proposal has an invalid shard", certified: 1, wrongUpdate: true, badShardID: true, wantNext: 2},
 		{name: "stored updates do not lead to the root", certified: 2, wrongUpdate: true, wantErr: "leads to root"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -96,6 +98,9 @@ func TestRestartedParentRecoversShardUpdates(t *testing.T) {
 			two.ShardRoots = []models.ShardRoot{updated}
 			if tc.wrongUpdate {
 				two.ShardRoots[0].RootHash = hash(0xB3)
+				if tc.badShardID {
+					two.ShardRoots[0].ShardID = 3 // too short for the tree
+				}
 			}
 			if !tc.noProposal {
 				require.NoError(t, blocks.StoreParentProposal(ctx, two))

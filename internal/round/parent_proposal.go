@@ -103,16 +103,13 @@ func (prm *ParentRoundManager) LoadDurableProposal(ctx context.Context, blockNum
 	if !bytes.Equal(snapshot.GetRootHashRaw(), block.ProposalBaseRoot) {
 		return block, true, nil // built on another state, which the BFT client handles
 	}
-	if len(block.ShardRoots) > 0 {
-		if _, err := snapshot.AddLeaves(shardLeaves(shardUpdatesOf(block))); err != nil {
-			return nil, false, fmt.Errorf("failed to apply the shard updates of parent proposal %s: %w", blockNumber.String(), err)
-		}
-	}
-	if root := api.HexBytes(snapshot.GetRootHashRaw()); !bytes.Equal(root, block.RootHash) {
+	err = prm.addShardLeaves(snapshot, shardUpdatesOf(block))
+	if root := api.HexBytes(snapshot.GetRootHashRaw()); err != nil || !bytes.Equal(root, block.RootHash) {
 		prm.logger.WithContext(ctx).Error("Stored parent proposal is not used, its shard updates do not lead to its root",
 			"blockNumber", blockNumber.String(),
 			"rootHash", block.RootHash.String(),
-			"actualRoot", root.String())
+			"actualRoot", root.String(),
+			"error", err)
 		return nil, false, prm.AbandonDurableProposal(ctx, block)
 	}
 	return block, true, nil
@@ -202,10 +199,8 @@ func (prm *ParentRoundManager) FinalizeCertifiedProposal(ctx context.Context, bl
 	}
 
 	snapshot := prm.parentSMT.CreateSnapshot()
-	if len(updates) > 0 {
-		if _, err := snapshot.AddLeaves(shardLeaves(updates)); err != nil {
-			return false, fmt.Errorf("failed to apply the shard updates of parent proposal %s: %w", blockNumber.String(), err)
-		}
+	if err := prm.addShardLeaves(snapshot, updates); err != nil {
+		return false, fmt.Errorf("failed to apply the shard updates of parent proposal %s: %w", blockNumber.String(), err)
 	}
 	if root := api.HexBytes(snapshot.GetRootHashRaw()); !bytes.Equal(root, rootHash) {
 		if stored == nil {
@@ -231,7 +226,7 @@ func (prm *ParentRoundManager) FinalizeCertifiedProposal(ctx context.Context, bl
 		return false, err
 	}
 
-	snapshot.Commit(prm.parentSMT)
+	prm.commitSnapshot(snapshot)
 	prm.smtBackend.SetCommittedBlockNumber(blockNumber)
 	prm.behindCertified.Store(false)
 	prm.roundMutex.Lock()
@@ -301,10 +296,22 @@ func (prm *ParentRoundManager) storeFinalizedBlock(ctx context.Context, block *m
 	return nil
 }
 
-func shardLeaves(updates map[int]*models.ShardRootUpdate) []*smt.Leaf {
+func (prm *ParentRoundManager) commitSnapshot(snapshot *smt.ThreadSafeSmtSnapshot) {
+	prm.snapshotMutex.Lock()
+	defer prm.snapshotMutex.Unlock()
+	snapshot.Commit(prm.parentSMT)
+}
+
+func (prm *ParentRoundManager) addShardLeaves(snapshot *smt.ThreadSafeSmtSnapshot, updates map[int]*models.ShardRootUpdate) error {
+	if len(updates) == 0 {
+		return nil
+	}
 	leaves := make([]*smt.Leaf, 0, len(updates))
 	for _, update := range updates {
 		leaves = append(leaves, smt.NewLeaf(update.GetPath(), update.RootHash))
 	}
-	return leaves
+	prm.snapshotMutex.Lock()
+	defer prm.snapshotMutex.Unlock()
+	_, err := snapshot.AddLeaves(leaves)
+	return err
 }

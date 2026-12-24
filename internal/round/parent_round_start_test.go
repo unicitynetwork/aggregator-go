@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/unicitynetwork/bft-go-base/types"
+
 	"github.com/unicitynetwork/aggregator-go/internal/bft"
 	"github.com/unicitynetwork/aggregator-go/internal/models"
 	"github.com/unicitynetwork/aggregator-go/internal/smt"
@@ -363,6 +365,7 @@ func (suite *ParentRoundManagerTestSuite) TestRoundFinalizedInStorageCanBeTriedA
 	newBlock := func(root byte, certificate []byte) *models.Block {
 		return models.NewBlock(api.NewBigIntFromUint64(1), "unicity", 0, "1.0", "test", makeTestHash(root), nil, certificate, 100)
 	}
+	suite.Require().NoError(suite.storage.BlockStorage().(interface{ CreateIndexes(context.Context) error }).CreateIndexes(ctx))
 	suite.Require().NoError(prm.storeProposal(ctx, newBlock(1, nil), nil))
 	suite.Require().NoError(prm.storeFinalizedBlock(ctx, newBlock(1, []byte{1}), nil))
 
@@ -372,4 +375,48 @@ func (suite *ParentRoundManagerTestSuite) TestRoundFinalizedInStorageCanBeTriedA
 	stored, err := suite.storage.BlockStorage().GetByNumber(ctx, api.NewBigIntFromUint64(1))
 	suite.Require().NoError(err)
 	suite.Require().Equal([]byte{1}, []byte(stored.UnicityCertificate))
+}
+
+// Deactivation removes the round while the certificate handler may be finalizing it. The shard updates
+// then come from the stored proposal, or the block would be stored without them.
+func (suite *ParentRoundManagerTestSuite) TestFinalizeWithoutItsRoundUsesTheStoredProposal() {
+	ctx := context.Background()
+	prm, client := suite.newActiveParent(20 * time.Millisecond)
+	defer prm.Stop(ctx)
+	suite.Require().NoError(client.startRound(ctx, prm, 1, 100))
+	suite.Require().NoError(prm.SubmitShardRoot(ctx, models.NewShardRootUpdate(16, makeTestHash(0xA1))))
+	suite.Require().Eventually(func() bool { return len(client.proposed()) == 1 }, 5*time.Second, time.Millisecond)
+	block := client.proposed()[0]
+	uc, err := types.Cbor.Marshal(types.UnicityCertificate{InputRecord: &types.InputRecord{RoundNumber: 1, Hash: []byte(block.RootHash), Timestamp: 100}})
+	suite.Require().NoError(err)
+	block.UnicityCertificate = uc
+	suite.Require().NoError(prm.Deactivate(ctx))
+
+	suite.Require().NoError(prm.FinalizeBlock(ctx, block))
+	suite.Require().Equal([]byte(block.RootHash), prm.parentSMT.GetRootHashRaw())
+	nodes, err := suite.storage.SmtStorage().GetAll(ctx)
+	suite.Require().NoError(err)
+	suite.Require().Len(nodes, 1)
+	suite.Require().Equal(makeTestHash(0xA1), []byte(nodes[0].Value))
+}
+
+// Run with -race: a certificate commits one snapshot while a round adds its leaves to another.
+func (suite *ParentRoundManagerTestSuite) TestSnapshotsAreCommittedWhileLeavesAreAdded() {
+	prm, _ := suite.newActiveParent(time.Hour)
+	defer prm.Stop(context.Background())
+	run := func(shardID int, commit bool) {
+		for i := range 200 {
+			snapshot := prm.parentSMT.CreateSnapshot()
+			update := models.NewShardRootUpdate(shardID, makeTestHash(byte(i+1)))
+			suite.NoError(prm.addShardLeaves(snapshot, map[int]*models.ShardRootUpdate{shardID: update}))
+			if commit {
+				prm.commitSnapshot(snapshot)
+			}
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { defer wg.Done(); run(17, false) }()
+	run(16, true)
+	wg.Wait()
 }
