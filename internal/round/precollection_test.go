@@ -1104,6 +1104,11 @@ func TestChildRound_ParentProofTimeoutIsRetriable(t *testing.T) {
 	assert.Nil(t, block, "block should not be finalized before proof is released")
 	assert.Greater(t, rootClient.inner.SubmissionCount(), 1, "a parent that has restarted needs the root again")
 
+	// The proof is found also while the parent refuses the root.
+	rootClient.inner.SetSubmissionError(errors.New("parent refuses the root"))
+	attempts := rootClient.inner.SubmissionAttempts()
+	require.Eventually(t, func() bool { return rootClient.inner.SubmissionAttempts() > attempts+1 }, 3*time.Second, 10*time.Millisecond)
+
 	close(rootClient.releaseProof)
 
 	require.Eventually(t, func() bool {

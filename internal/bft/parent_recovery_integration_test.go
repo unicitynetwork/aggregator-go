@@ -63,7 +63,9 @@ func TestRestartedParentRecoversShardUpdates(t *testing.T) {
 		noProposal  bool
 		wantResent  bool
 		wantBehind  bool
+		forked      bool // round 1 is committed with a root other than the certified one
 		wrongUpdate bool
+		wantNext    uint64 // the round started when nothing is recovered; 3 by default
 		wantErr     string
 	}{
 		{name: "certified while down", certified: 2},
@@ -71,6 +73,8 @@ func TestRestartedParentRecoversShardUpdates(t *testing.T) {
 		{name: "certified after it was abandoned", certified: 2, abandoned: true},
 		{name: "not certified yet", certified: 1, wantResent: true},
 		{name: "proposal was not stored", certified: 2, noProposal: true, wantBehind: true},
+		{name: "committed round has another root", certified: 1, forked: true, noProposal: true, wantBehind: true, wantNext: 2},
+		{name: "uncertified proposal does not lead to its root", certified: 1, wrongUpdate: true, wantNext: 2},
 		{name: "stored updates do not lead to the root", certified: 2, wrongUpdate: true, wantErr: "leads to root"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -121,6 +125,9 @@ func TestRestartedParentRecoversShardUpdates(t *testing.T) {
 			if tc.certified == 1 {
 				root = root1
 			}
+			if tc.forked {
+				root = hash(0xC1)
+			}
 			if tc.wantResent {
 				requests, err := bft.InitializeAndCertifyResent(t, log, parent, tc.certified, root)
 				require.NoError(t, err)
@@ -136,12 +143,16 @@ func TestRestartedParentRecoversShardUpdates(t *testing.T) {
 				}
 				require.NoError(t, err)
 			}
-			require.Equal(t, []uint64{3}, parent.started)
+			next := uint64(3)
+			if tc.wantNext != 0 {
+				next = tc.wantNext
+			}
+			require.Equal(t, []uint64{next}, parent.started)
 
 			committed, height, err := parent.CommittedRoot(ctx)
 			require.NoError(t, err)
 			require.Equal(t, tc.wantBehind, parent.BehindCertifiedState())
-			if tc.wantBehind {
+			if tc.wantBehind || tc.certified == 1 && !tc.wantResent {
 				require.EqualValues(t, 1, height.Uint64())
 				require.Equal(t, []byte(root1), committed)
 				return

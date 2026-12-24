@@ -70,10 +70,43 @@ func shardRootsOf(updates map[int]*models.ShardRootUpdate) []models.ShardRoot {
 	return roots
 }
 
+func shardUpdatesOf(proposal *models.Block) map[int]*models.ShardRootUpdate {
+	updates := make(map[int]*models.ShardRootUpdate, len(proposal.ShardRoots))
+	for _, shard := range proposal.ShardRoots {
+		updates[shard.ShardID] = models.NewShardRootUpdate(shard.ShardID, shard.RootHash)
+	}
+	return updates
+}
+
 // LoadDurableProposal returns the stored proposal of the round that is not certified yet, if there is
 // one. The BFT client sends it again after a restart instead of a new one: the root chain may already
-// have the first request.
+// have the first request. A proposal whose shard updates do not lead to its root is not returned, since
+// the round could not be finalized once it is certified.
 func (prm *ParentRoundManager) LoadDurableProposal(ctx context.Context, blockNumber *api.BigInt) (*models.Block, bool, error) {
+	block, found, err := prm.storedProposal(ctx, blockNumber)
+	if err != nil || !found {
+		return nil, false, err
+	}
+	snapshot := prm.parentSMT.CreateSnapshot()
+	if !bytes.Equal(snapshot.GetRootHashRaw(), block.ProposalBaseRoot) {
+		return block, true, nil // built on another state, which the BFT client handles
+	}
+	if len(block.ShardRoots) > 0 {
+		if _, err := snapshot.AddLeaves(shardLeaves(shardUpdatesOf(block))); err != nil {
+			return nil, false, fmt.Errorf("failed to apply the shard updates of parent proposal %s: %w", blockNumber.String(), err)
+		}
+	}
+	if root := api.HexBytes(snapshot.GetRootHashRaw()); !bytes.Equal(root, block.RootHash) {
+		prm.logger.WithContext(ctx).Error("Stored parent proposal is not used, its shard updates do not lead to its root",
+			"blockNumber", blockNumber.String(),
+			"rootHash", block.RootHash.String(),
+			"actualRoot", root.String())
+		return nil, false, nil
+	}
+	return block, true, nil
+}
+
+func (prm *ParentRoundManager) storedProposal(ctx context.Context, blockNumber *api.BigInt) (*models.Block, bool, error) {
 	block, err := getBlockAnyFinalization(ctx, prm.storage, blockNumber)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to load parent proposal %s: %w", blockNumber.String(), err)
@@ -90,7 +123,7 @@ func (prm *ParentRoundManager) AbandonDurableProposal(ctx context.Context, propo
 	prm.proposalMutex.Lock()
 	defer prm.proposalMutex.Unlock()
 	return prm.storage.WithTransaction(ctx, func(txCtx context.Context) error {
-		stored, found, err := prm.LoadDurableProposal(txCtx, proposal.Index)
+		stored, found, err := prm.storedProposal(txCtx, proposal.Index)
 		if err != nil || !found {
 			return err
 		}
@@ -119,6 +152,10 @@ func (prm *ParentRoundManager) FinalizeCertifiedProposal(ctx context.Context, bl
 		return false, fmt.Errorf("failed to read committed parent state: %w", err)
 	}
 	if committedNumber != nil && committedNumber.Cmp(blockNumber.Int) >= 0 {
+		if committedNumber.Cmp(blockNumber.Int) == 0 && !bytes.Equal(committedRoot, rootHash) {
+			prm.setBehindCertified(ctx, fmt.Errorf("round %s is committed with root %s, certified root is %s",
+				blockNumber.String(), api.HexBytes(committedRoot).String(), rootHash.String()))
+		}
 		return false, nil
 	}
 	stored, err := getBlockAnyFinalization(ctx, prm.storage, blockNumber)
@@ -149,10 +186,7 @@ func (prm *ParentRoundManager) FinalizeCertifiedProposal(ctx context.Context, bl
 		return true, nil
 	}
 	if stored != nil {
-		updates = make(map[int]*models.ShardRootUpdate, len(stored.ShardRoots))
-		for _, shard := range stored.ShardRoots {
-			updates[shard.ShardID] = models.NewShardRootUpdate(shard.ShardID, shard.RootHash)
-		}
+		updates = shardUpdatesOf(stored)
 	}
 
 	snapshot := prm.parentSMT.CreateSnapshot()

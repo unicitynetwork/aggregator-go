@@ -522,7 +522,7 @@ func (prm *ParentRoundManager) IsReady() bool {
 	return prm.ready.Load() && !prm.behindCertified.Load()
 }
 
-// BehindCertifiedState reports whether the parent lacks the shard updates behind the certified root.
+// BehindCertifiedState reports whether the state of the parent is known not to be the certified one.
 func (prm *ParentRoundManager) BehindCertifiedState() bool {
 	return prm.behindCertified.Load()
 }
@@ -650,7 +650,7 @@ func (prm *ParentRoundManager) Activate(ctx context.Context) error {
 	// Without it, start the round here.
 	if !prm.config.BFT.Enabled {
 		// The stub certifies a proposal only while it handles the request, so a stored one is obsolete.
-		left, found, err := prm.LoadDurableProposal(ctx, nextRoundNumber)
+		left, found, err := prm.storedProposal(ctx, nextRoundNumber)
 		if err != nil {
 			return err
 		}

@@ -232,9 +232,12 @@ func (rm *RoundManager) proposeBlock(ctx context.Context, round *Round, blockNum
 					"rootHash", rootHash.String(),
 					"timeout", rm.config.Sharding.Child.ParentPollTimeout)
 				// A parent that restarts loses the roots it has accepted and not yet proposed. For one
-				// that still has this root, the same root again changes nothing.
-				if err := rm.submitShardRootWithRetry(ctx, request); err != nil {
-					return fmt.Errorf("failed to submit root hash to parent shard again: %w", err)
+				// that still has this root, the same root again changes nothing. The proof can be there
+				// already, so a failure does not hold up the polling.
+				if err := rm.rootClient.SubmitShardRoot(ctx, request); err != nil {
+					rm.logger.WithContext(ctx).Warn("Failed to submit shard root to parent again",
+						"rootHash", rootHash.String(),
+						"error", err.Error())
 				}
 				continue
 			}
