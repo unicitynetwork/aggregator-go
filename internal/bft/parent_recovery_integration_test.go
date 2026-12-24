@@ -149,6 +149,12 @@ func TestRestartedParentRecoversShardUpdates(t *testing.T) {
 			}
 			require.Equal(t, []uint64{next}, parent.started)
 
+			if tc.wrongUpdate {
+				rebuilt := models.NewBlock(two.Index, "unicity", 0, "1.0", "test", hash(0xD1), root1, nil, ref)
+				rebuilt.Status = models.FinalityStatusProposed
+				require.NoError(t, blocks.StoreParentProposal(ctx, rebuilt), "the started round can store its proposal")
+			}
+
 			committed, height, err := parent.CommittedRoot(ctx)
 			require.NoError(t, err)
 			require.Equal(t, tc.wantBehind, parent.BehindCertifiedState())

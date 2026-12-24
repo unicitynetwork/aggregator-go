@@ -55,7 +55,19 @@ func (prm *ParentRoundManager) storeProposal(ctx context.Context, block *models.
 	}
 	storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), proposalStoreTimeout)
 	defer cancel()
-	if err := blocks.StoreParentProposal(storeCtx, block); err != nil {
+	err = blocks.StoreParentProposal(storeCtx, block)
+	if errors.Is(err, interfaces.ErrDuplicateKey) {
+		// The round can be finalized already, when the reply of the transaction that did it was lost and
+		// the round is tried again. storeFinalizedBlock then keeps the stored block.
+		finalized, getErr := prm.storage.BlockStorage().GetByNumber(storeCtx, block.Index)
+		if getErr != nil {
+			return fmt.Errorf("failed to get stored parent block %s: %w", block.Index.String(), getErr)
+		}
+		if finalized != nil && bytes.Equal(finalized.RootHash, block.RootHash) {
+			return nil
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("failed to store parent proposal %s: %w", block.Index.String(), err)
 	}
 	return nil
@@ -80,8 +92,8 @@ func shardUpdatesOf(proposal *models.Block) map[int]*models.ShardRootUpdate {
 
 // LoadDurableProposal returns the stored proposal of the round that is not certified yet, if there is
 // one. The BFT client sends it again after a restart instead of a new one: the root chain may already
-// have the first request. A proposal whose shard updates do not lead to its root is not returned, since
-// the round could not be finalized once it is certified.
+// have the first request. A proposal whose shard updates do not lead to its root is abandoned, since the
+// round could not be finalized once it is certified.
 func (prm *ParentRoundManager) LoadDurableProposal(ctx context.Context, blockNumber *api.BigInt) (*models.Block, bool, error) {
 	block, found, err := prm.storedProposal(ctx, blockNumber)
 	if err != nil || !found {
@@ -101,7 +113,7 @@ func (prm *ParentRoundManager) LoadDurableProposal(ctx context.Context, blockNum
 			"blockNumber", blockNumber.String(),
 			"rootHash", block.RootHash.String(),
 			"actualRoot", root.String())
-		return nil, false, nil
+		return nil, false, prm.AbandonDurableProposal(ctx, block)
 	}
 	return block, true, nil
 }

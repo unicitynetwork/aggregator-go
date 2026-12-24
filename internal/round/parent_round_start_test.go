@@ -10,6 +10,7 @@ import (
 	"github.com/unicitynetwork/aggregator-go/internal/bft"
 	"github.com/unicitynetwork/aggregator-go/internal/models"
 	"github.com/unicitynetwork/aggregator-go/internal/smt"
+	"github.com/unicitynetwork/aggregator-go/internal/storage/interfaces"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
@@ -351,4 +352,24 @@ func (suite *ParentRoundManagerTestSuite) TestUpdatesBeforeTheFirstRoundAreKept(
 
 	suite.Require().NoError(prm.Deactivate(ctx))
 	suite.Require().Error(prm.SubmitShardRoot(ctx, update), "an inactive parent takes no shard roots")
+}
+
+// The transaction that finalizes a round can succeed without its reply arriving. The round is then tried
+// again from its proposal, and has to complete with the stored block.
+func (suite *ParentRoundManagerTestSuite) TestRoundFinalizedInStorageCanBeTriedAgain() {
+	ctx := context.Background()
+	prm, _ := suite.newActiveParent(time.Hour)
+	defer prm.Stop(ctx)
+	newBlock := func(root byte, certificate []byte) *models.Block {
+		return models.NewBlock(api.NewBigIntFromUint64(1), "unicity", 0, "1.0", "test", makeTestHash(root), nil, certificate, 100)
+	}
+	suite.Require().NoError(prm.storeProposal(ctx, newBlock(1, nil), nil))
+	suite.Require().NoError(prm.storeFinalizedBlock(ctx, newBlock(1, []byte{1}), nil))
+
+	suite.Require().NoError(prm.storeProposal(ctx, newBlock(1, nil), nil))
+	suite.Require().NoError(prm.storeFinalizedBlock(ctx, newBlock(1, []byte{2}), nil))
+	suite.Require().ErrorIs(prm.storeProposal(ctx, newBlock(2, nil), nil), interfaces.ErrDuplicateKey)
+	stored, err := suite.storage.BlockStorage().GetByNumber(ctx, api.NewBigIntFromUint64(1))
+	suite.Require().NoError(err)
+	suite.Require().Equal([]byte{1}, []byte(stored.UnicityCertificate))
 }
