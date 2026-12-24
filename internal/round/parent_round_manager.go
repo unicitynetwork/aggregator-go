@@ -84,8 +84,8 @@ type ParentRoundManager struct {
 	behindCertified atomic.Bool
 	// proposalMutex orders the writes of stored proposals.
 	proposalMutex sync.Mutex
-	// snapshotMutex is held while leaves are added to a snapshot of parentSMT and while one is committed.
-	// Adding leaves reads the root of parentSMT, and a certificate can commit another snapshot meanwhile.
+	// snapshotMutex is held while leaves are added to a snapshot of parentSMT, and while parentSMT is
+	// changed. Adding leaves reads the root of parentSMT, and a certificate can change it meanwhile.
 	snapshotMutex sync.Mutex
 
 	// referenceTime is the BFT seal timestamp the next round will pin; see
@@ -853,7 +853,9 @@ func (prm *ParentRoundManager) reconstructParentSMT(ctx context.Context) error {
 	}
 
 	if len(leaves) > 0 {
+		prm.snapshotMutex.Lock()
 		_, err := prm.parentSMT.AddLeaves(leaves)
+		prm.snapshotMutex.Unlock()
 		if err != nil {
 			return fmt.Errorf("failed to add leaves to parent SMT during reconstruction: %w", err)
 		}
