@@ -398,6 +398,17 @@ func (prm *ParentRoundManager) processRound(ctx context.Context, round *ParentRo
 		if err != nil {
 			return fmt.Errorf("failed to get previous block %s: %w", prevBlockNumber.String(), err)
 		}
+		if prevBlock == nil {
+			// A round that timed out leaves a gap in the block numbers: the proposal
+			// extends the latest finalized block.
+			latestBlock, err := prm.storage.BlockStorage().GetLatest(ctx)
+			if err != nil {
+				return fmt.Errorf("failed to get latest block: %w", err)
+			}
+			if latestBlock != nil && latestBlock.Index.Cmp(round.Number.Int) < 0 {
+				prevBlock = latestBlock
+			}
+		}
 		if prevBlock != nil {
 			previousBlockHash = prevBlock.RootHash
 		}
@@ -747,19 +758,72 @@ func (prm *ParentRoundManager) FinalizeBlock(ctx context.Context, block *models.
 	return nil
 }
 
+// FinalizeCertifiedProposal finalizes an empty round that was certified while this node did not hold
+// its proposal, for example because it restarted before the certificate arrived. A parent stores a
+// block only when it finalizes it, so the block is rebuilt from the certificate: with the certified
+// root equal to the committed one, no shard update is missing. A certified root that differs cannot
+// be recovered here, since the shard updates behind it are not stored, and is reported as not recovered.
+func (prm *ParentRoundManager) FinalizeCertifiedProposal(ctx context.Context, blockNumber *api.BigInt, rootHash api.HexBytes, unicityCertificate, partitionView api.HexBytes) (bool, error) {
+	committedRoot, committedNumber, err := prm.CommittedRoot(ctx)
+	if err != nil {
+		return false, fmt.Errorf("failed to read committed parent state: %w", err)
+	}
+	if !bytes.Equal(committedRoot, rootHash) || (committedNumber != nil && committedNumber.Cmp(blockNumber.Int) >= 0) {
+		return false, nil
+	}
+
+	var uc types.UnicityCertificate
+	if err := types.Cbor.Unmarshal(unicityCertificate, &uc); err != nil {
+		return false, fmt.Errorf("failed to decode unicity certificate of round %s: %w", blockNumber.String(), err)
+	}
+	if uc.InputRecord == nil {
+		return false, fmt.Errorf("unicity certificate of round %s has no input record", blockNumber.String())
+	}
+	block := models.NewBlock(blockNumber, prm.config.Chain.ID, 0, prm.config.Chain.Version, prm.config.Chain.ForkID,
+		rootHash, api.HexBytes(uc.InputRecord.PreviousHash), unicityCertificate, uc.InputRecord.Timestamp)
+	block.PartitionView = partitionView
+	block.Finalized = true
+	if err := prm.storage.BlockStorage().Store(ctx, block); err != nil {
+		if !errors.Is(err, interfaces.ErrDuplicateKey) {
+			return false, fmt.Errorf("failed to store certified empty parent block %s: %w", blockNumber.String(), err)
+		}
+		// Another node finalized the round after this one read its state. Keep its block.
+		stored, err := prm.storage.BlockStorage().GetByNumber(ctx, blockNumber)
+		if err != nil {
+			return false, fmt.Errorf("failed to get stored parent block %s: %w", blockNumber.String(), err)
+		}
+		if stored == nil {
+			return false, fmt.Errorf("stored parent block %s is not finalized", blockNumber.String())
+		}
+		if !bytes.Equal(stored.RootHash, rootHash) {
+			return false, fmt.Errorf("stored parent block %s root %s does not match certified root %s",
+				blockNumber.String(), stored.RootHash.String(), rootHash.String())
+		}
+	}
+
+	prm.smtBackend.SetCommittedBlockNumber(blockNumber)
+	metrics.SetBlockHeight(blockNumber.Int)
+	prm.logger.WithContext(ctx).Info("Finalized certified empty parent round from its certificate",
+		"blockNumber", blockNumber.String())
+	return true, nil
+}
+
 func (prm *ParentRoundManager) reconstructParentSMT(ctx context.Context) error {
 	smtNodes, err := prm.storage.SmtStorage().GetAll(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to get SMT nodes for reconstruction: %w", err)
 	}
 
+	// With no SMT nodes the tree stays empty, and the check below still runs. A parent that has
+	// certified only empty rounds has blocks with the empty root, and the latest one is the committed
+	// height. Shard states and their block are stored in one transaction, so no SMT nodes under a
+	// latest block with another root is a storage fault.
 	if len(smtNodes) == 0 {
-		prm.logger.WithContext(ctx).Info("No existing SMT nodes found, starting with empty parent SMT")
-		return nil
+		prm.logger.WithContext(ctx).Info("No SMT nodes found in storage, starting with an empty parent SMT")
+	} else {
+		prm.logger.WithContext(ctx).Info("Reconstructing parent SMT from current shard states",
+			"nodeCount", len(smtNodes))
 	}
-
-	prm.logger.WithContext(ctx).Info("Reconstructing parent SMT from current shard states",
-		"nodeCount", len(smtNodes))
 
 	leaves := make([]*smt.Leaf, 0, len(smtNodes))
 	for _, node := range smtNodes {

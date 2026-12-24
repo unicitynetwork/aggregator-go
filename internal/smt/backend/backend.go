@@ -85,6 +85,8 @@ type DiskBacked interface {
 }
 
 type Snapshot interface {
+	// BaseRoot is the immutable root from which this snapshot was created.
+	BaseRoot() []byte
 	AddLeavesClassified(ctx context.Context, leaves []LeafInput) (BatchApplyResult, error)
 	RootHashRaw(ctx context.Context) ([]byte, error)
 	Fork(ctx context.Context) (Snapshot, error)
@@ -207,14 +209,14 @@ func (b *MemoryBackend) CommittedState(ctx context.Context) (CommittedState, err
 }
 
 func (b *MemoryBackend) CreateSnapshot(ctx context.Context) (Snapshot, error) {
-	root, err := b.RootHashRaw(ctx)
-	if err != nil {
-		return nil, err
+	if b == nil || b.tree == nil {
+		return nil, fmt.Errorf("memory SMT backend not initialized")
 	}
+	snapshot := b.tree.CreateSnapshot()
 	return &MemorySnapshot{
-		snapshot: b.tree.CreateSnapshot(),
+		snapshot: snapshot,
 		target:   b,
-		baseRoot: root,
+		baseRoot: cloneBytes(snapshot.GetRootHashRaw()),
 	}, nil
 }
 
@@ -265,6 +267,8 @@ type MemorySnapshot struct {
 	baseRoot []byte
 	closed   bool
 }
+
+func (s *MemorySnapshot) BaseRoot() []byte { return cloneBytes(s.baseRoot) }
 
 func (s *MemorySnapshot) AddLeavesClassified(ctx context.Context, inputs []LeafInput) (BatchApplyResult, error) {
 	if s == nil || s.snapshot == nil || s.target == nil {

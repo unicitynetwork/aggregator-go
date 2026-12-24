@@ -54,7 +54,14 @@ func (bs *BlockStorage) Store(ctx context.Context, block *models.Block) error {
 	if err != nil {
 		return fmt.Errorf("failed to convert block to bson: %w", err)
 	}
-	_, err = bs.collection.InsertOne(ctx, blockBSON)
+	if block.Status == models.FinalityStatusProposed && !block.Finalized {
+		// The same round may be rebuilt after its uncertified proposal was
+		// abandoned. A live or finalized row still conflicts on the unique index.
+		filter := bson.M{"index": blockBSON.Index, "finalized": false, "status": models.FinalityStatusAbandoned}
+		_, err = bs.collection.ReplaceOne(ctx, filter, blockBSON, options.Replace().SetUpsert(true))
+	} else {
+		_, err = bs.collection.InsertOne(ctx, blockBSON)
+	}
 	if err != nil {
 		if mongo.IsDuplicateKeyError(err) {
 			return fmt.Errorf("block already exists: %w", interfaces.ErrDuplicateKey)
@@ -483,6 +490,14 @@ func (bs *BlockStorage) GetUnfinalized(ctx context.Context) ([]*models.Block, er
 // the UC, so a stored view can only belong to the stored UC bytes.
 func certificateUpdate(block *models.Block, set bson.M) bson.M {
 	set["unicityCertificate"] = block.UnicityCertificate.String()
+	if fragment := block.ParentFragment; fragment != nil {
+		// A child block holds one parent proof: the fragment leads to the root of this certificate.
+		set["parentFragment"] = models.ParentFragmentBSON{
+			CertificateBytes: fragment.CertificateBytes,
+			ShardLeafValue:   fragment.ShardLeafValue,
+		}
+		set["parentBlockNumber"] = block.ParentBlockNumber
+	}
 	update := bson.M{}
 	if len(block.PartitionView) > 0 {
 		set["partitionView"] = block.PartitionView.String()
