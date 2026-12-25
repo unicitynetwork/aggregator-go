@@ -1,0 +1,86 @@
+{
+  "description": "The authorities of the non-inclusion and uc-consolidation corpora as trust base v2 bundles. Every vector has the same expected result when the version 1 trust base it names is replaced by the bundle with that source.",
+  "generator": "go run ./cmd/gen-v2-authority-fixtures",
+  "authorities": [
+    {
+      "file": "non-inclusion-big-epoch.cbor",
+      "entryId": "578c82caf484126887864558c7576991a8a048368fab7d8d9dada01539641095",
+      "sha256": "31a558469d4f5937f66d52bb599d20c58ce6ec2d125abeacf0acd924078de29b",
+      "sourceSha256": "00de35dbfa7c25a64c971fa4e5356949106e5fd334ef946c617b54f65c301b8e",
+      "sources": [
+        "non-inclusion/v2/authority/big-epoch.cbor"
+      ]
+    },
+    {
+      "file": "non-inclusion-late-epoch-start.cbor",
+      "entryId": "bdc08b9260704598ff76d26893bd273987a676da15585ff0af4cbb31350114cc",
+      "sha256": "4899e137401e7c7b79063d35d547c26dfc21ec464a9be65342efccec536a60c6",
+      "sourceSha256": "e719e8f39f61e4061d54906cc78cffb577b7d2afcf6a3149657477cb7f7f710a",
+      "sources": [
+        "non-inclusion/v2/authority/late-epoch-start.cbor"
+      ]
+    },
+    {
+      "file": "non-inclusion-other-epoch.cbor",
+      "entryId": "717522e5989afe053b2163a6b96d8b2fee5091852dd30afcdb371c9bd6279aa8",
+      "sha256": "f86f68516add6c7e686a75977b08c53f68d92e5904becc17ea282a49d4052858",
+      "sourceSha256": "40d8223f44a3d0adccda98a75d372265cd45a7a1e20bf0f8e8d589829919b691",
+      "sources": [
+        "non-inclusion/v2/authority/other-epoch.cbor",
+        "uc-consolidation/v1/negative/trust-base-other-epoch/trust-base.cbor"
+      ]
+    },
+    {
+      "file": "non-inclusion-other-network.cbor",
+      "entryId": "f3c37b95bdee416ca6b43075d2eab2d66579e4bcf62aa867bfe37fcdfbda2563",
+      "sha256": "75465c5f27dc263bd95110a93e1559c0ef4c03d1b6717476b071ed0ea3f8b746",
+      "sourceSha256": "177c2161af86f3709d5c46394099f1018acc0b5ac842deddc27d2e2252e6c7e4",
+      "sources": [
+        "non-inclusion/v2/authority/other-network.cbor"
+      ]
+    },
+    {
+      "file": "non-inclusion-trust-base.cbor",
+      "entryId": "773bfb86797ff75b2572bb20a95b26ba6433422b07e55fdcc4001aab06b66186",
+      "sha256": "1ed76c9443af00e170a25b7fa227502f85520466b6723c6e2c2ebe17af67ac97",
+      "sourceSha256": "a2909914b7a076efbeb839650f273ade6802f236970461c5dcb19dcbdd204446",
+      "sources": [
+        "non-inclusion/v2/authority/trust-base.cbor",
+        "uc-consolidation/v1/large-values/trust-base.cbor",
+        "uc-consolidation/v1/nil-vs-empty/trust-base.cbor",
+        "uc-consolidation/v1/shards-1/trust-base.cbor",
+        "uc-consolidation/v1/shards-4/trust-base.cbor",
+        "uc-consolidation/v1/shards-4-timeout-unchanged/trust-base.cbor",
+        "uc-consolidation/v1/shards-8/trust-base.cbor",
+        "uc-consolidation/v1/witness-alt/trust-base.cbor"
+      ]
+    },
+    {
+      "file": "non-inclusion-untrusted-keys.cbor",
+      "entryId": "6143c6722cc57344aa7cb3c42652433f8c23e211b75f88f3518a7cf3f5fa359c",
+      "sha256": "b84a82963741c3aac4cd8856882d0a629d9a533dbd322dc370c279df6d1c1cbf",
+      "sourceSha256": "c0f98a05708723a22621cdf421f39a03998ae7b37270a0cf30ecb2b26e210d92",
+      "sources": [
+        "non-inclusion/v2/authority/untrusted-keys.cbor"
+      ]
+    },
+    {
+      "file": "uc-consolidation-trust-base-other-authority.cbor",
+      "entryId": "26a324f19e3b1744528a718531b487eeb15e84a815cb1a2d63efed315bfdc94a",
+      "sha256": "e979df358a8c65f40a503056a15c35f91d7c4e6b8615e98f357a36e8fd3c72ec",
+      "sourceSha256": "22eecdb90df3cc7b7d522ebe950e9de1d1a497049ab2698a1d1c9f36430e5278",
+      "sources": [
+        "uc-consolidation/v1/negative/trust-base-other-authority/trust-base.cbor"
+      ]
+    },
+    {
+      "file": "uc-consolidation-trust-base-other-network.cbor",
+      "entryId": "9fcf55863711c413bdeead4c92e5fc83bd4abc969c09f278f44665862b7a9362",
+      "sha256": "00d4956ae6eb07d6c6f968ce545a7aff320149ce91e70abecf7f6694a4d63dc0",
+      "sourceSha256": "f3bb14b06515e037ddadd2449f27f52269ed853c84085e2f64b6e28fe25b3ea7",
+      "sources": [
+        "uc-consolidation/v1/negative/trust-base-other-network/trust-base.cbor"
+      ]
+    }
+  ]
+}
