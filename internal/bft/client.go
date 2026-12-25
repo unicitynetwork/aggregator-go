@@ -1590,11 +1590,24 @@ func (c *BFTClientImpl) clock() time.Time {
 }
 
 const (
-	// requestResendInterval is the least time between two deliveries of the same request.
-	requestResendInterval = 5 * time.Second
+	// maxResendInterval bounds resendInterval, and is the interval when the T2 timeout is not known.
+	maxResendInterval = 5 * time.Second
 	// maxRequestResends is how many times one request is sent again.
 	maxRequestResends = 10
 )
+
+// resendInterval is the least time between two deliveries of the same request. A resend helps only if it
+// arrives before the root chain times the round out, so it is a fraction of the T2 timeout of the shard.
+// The shard can switch to the next configuration at any time, so the shorter timeout of the two counts.
+func (c *BFTClientImpl) resendInterval() time.Duration {
+	interval := maxResendInterval
+	for _, conf := range []*types.PartitionDescriptionRecord{c.conf.ShardConf, c.conf.NextShardConf} {
+		if conf != nil && conf.T2Timeout > 0 {
+			interval = min(interval, conf.T2Timeout/5)
+		}
+	}
+	return interval
+}
 
 // sentRequest is a signed certification request with the proposal it was made for. It is outstanding
 // while that proposal is the proposed block: every path that ends the round clears or replaces it.
@@ -1621,7 +1634,7 @@ func (c *BFTClientImpl) resendRequestLocked(ctx context.Context, luc *types.Unic
 		return
 	}
 	now := c.clock()
-	if sent.resends >= maxRequestResends || now.Sub(sent.sentAt) < requestResendInterval {
+	if sent.resends >= maxRequestResends || now.Sub(sent.sentAt) < c.resendInterval() {
 		return
 	}
 	sent.resends++

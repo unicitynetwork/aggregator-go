@@ -67,7 +67,7 @@ func (f *resendFixture) answer(waitsFor uint64) {
 
 func TestOutstandingRequestIsResentUnchangedAndBounded(t *testing.T) {
 	f := newResendFixture(t)
-	f.clock = f.clock.Add(requestResendInterval - time.Millisecond)
+	f.clock = f.clock.Add(maxResendInterval - time.Millisecond)
 	f.answer(12)
 	require.Empty(t, f.delivered, "the request is too young to be lost")
 
@@ -77,7 +77,7 @@ func TestOutstandingRequestIsResentUnchangedAndBounded(t *testing.T) {
 	require.Len(t, f.delivered, 1, "at most one delivery per interval")
 
 	for range maxRequestResends + 5 {
-		f.clock = f.clock.Add(requestResendInterval)
+		f.clock = f.clock.Add(maxResendInterval)
 		f.answer(12)
 	}
 	require.Len(t, f.delivered, maxRequestResends)
@@ -90,7 +90,7 @@ func TestFailedResendIsRetried(t *testing.T) {
 	f := newResendFixture(t)
 	f.err = errors.New("no route")
 	for range 2 {
-		f.clock = f.clock.Add(requestResendInterval)
+		f.clock = f.clock.Add(maxResendInterval)
 		f.answer(12)
 	}
 	require.Len(t, f.delivered, 2)
@@ -129,4 +129,21 @@ func TestRequestIsNotResentAfterARepeatCertificate(t *testing.T) {
 	}
 	require.EqualValues(t, 22, f.luc.Load().GetRootRoundNumber())
 	require.Empty(t, f.delivered)
+}
+
+// A shard with a short T2 timeout needs the resend before the root chain times the round out.
+func TestResendIntervalFollowsTheT2Timeout(t *testing.T) {
+	f := newResendFixture(t)
+	f.conf.ShardConf = &types.PartitionDescriptionRecord{T2Timeout: 5 * time.Second}
+	f.clock = f.clock.Add(time.Second - time.Millisecond)
+	f.answer(12)
+	require.Empty(t, f.delivered)
+	f.clock = f.clock.Add(time.Millisecond)
+	f.answer(12)
+	require.Len(t, f.delivered, 1)
+
+	f.conf.ShardConf.T2Timeout = time.Minute
+	require.Equal(t, maxResendInterval, f.resendInterval())
+	f.conf.NextShardConf = &types.PartitionDescriptionRecord{T2Timeout: 10 * time.Second}
+	require.Equal(t, 2*time.Second, f.resendInterval(), "the shard may have switched to the next configuration")
 }
