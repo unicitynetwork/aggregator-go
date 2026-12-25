@@ -87,6 +87,11 @@ type (
 		lastCertResponseTime atomic.Int64
 		// timestamp when last certification request was sent (unix nano)
 		certRequestTime atomic.Int64
+		// sentRequest is the last signed certification request; guarded by ucProcessingMutex.
+		sentRequest *sentRequest
+		// deliver and now replace the network and the clock of the resends in tests.
+		deliver func(ctx context.Context, req *certification.BlockCertificationRequest, luc *types.UnicityCertificate) error
+		now     func() time.Time
 
 		trustBaseStore TrustBaseStore
 
@@ -713,6 +718,7 @@ func (c *BFTClientImpl) handleUnicityCertificate(ctx context.Context, uc *types.
 	if uc.IsDuplicate(prevLUC) {
 		if !wasInitializing {
 			c.logger.WithContext(ctx).Debug(fmt.Sprintf("duplicate UC (same root round %d)", uc.GetRootRoundNumber()))
+			c.resendRequestLocked(ctx, prevLUC, tr)
 			return nil
 		}
 		c.logger.WithContext(ctx).Info("Using retained UC to complete BFT client initialization",
@@ -1550,6 +1556,21 @@ func (c *BFTClientImpl) sendCertificationRequest(ctx context.Context, rootHash s
 	c.logger.WithContext(ctx).Info(fmt.Sprintf("Round %d sending block certification request to root chain, IR hash %X",
 		req.InputRecord.RoundNumber, req.InputRecord.Hash))
 
+	c.sentRequest = &sentRequest{block: c.proposedBlock, req: req, sentAt: c.clock()}
+	return c.deliverRequest(ctx, req, luc)
+}
+
+// deliverRequest sends a signed certification request to root nodes of the epoch of luc.
+func (c *BFTClientImpl) deliverRequest(ctx context.Context, req *certification.BlockCertificationRequest, luc *types.UnicityCertificate) error {
+	if c.deliver != nil {
+		return c.deliver(ctx, req, luc)
+	}
+	c.mu.Lock()
+	bftNetwork := c.network
+	c.mu.Unlock()
+	if bftNetwork == nil {
+		return errors.New("BFT client network is not initialized")
+	}
 	tb, err := c.authn.trustBase(ctx, luc.GetRootEpoch())
 	if err != nil {
 		return err
@@ -1559,6 +1580,74 @@ func (c *BFTClientImpl) sendCertificationRequest(ctx context.Context, rootHash s
 		return fmt.Errorf("selecting root nodes: %w", err)
 	}
 	return bftNetwork.Send(ctx, req, rootIDs...)
+}
+
+func (c *BFTClientImpl) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+const (
+	// maxResendInterval bounds resendInterval, and is the interval when the T2 timeout is not known.
+	maxResendInterval = 5 * time.Second
+	// maxRequestResends is how many times one request is sent again.
+	maxRequestResends = 10
+)
+
+// resendInterval is the least time between two deliveries of the same request. A resend helps only if it
+// arrives before the root chain times the round out, so it is a fraction of the T2 timeout of the shard.
+// The shard can switch to the next configuration at any time, so the shorter timeout of the two counts.
+func (c *BFTClientImpl) resendInterval() time.Duration {
+	interval := maxResendInterval
+	for _, conf := range []*types.PartitionDescriptionRecord{c.conf.ShardConf, c.conf.NextShardConf} {
+		if conf != nil && conf.T2Timeout > 0 {
+			interval = min(interval, conf.T2Timeout/5)
+		}
+	}
+	return interval
+}
+
+// sentRequest is a signed certification request with the proposal it was made for. It is outstanding
+// while that proposal is the proposed block: every path that ends the round clears or replaces it.
+type sentRequest struct {
+	block   *models.Block
+	req     *certification.BlockCertificationRequest
+	sentAt  time.Time // of the last delivery
+	resends int
+}
+
+// resendRequestLocked sends the outstanding certification request again when the root chain repeats
+// the certificate this client holds and still waits for the round of the request. That is the reply
+// to the inactivity handshake, and it means that no root round has certified the request: it may have
+// been lost, and without a resend the round would stand still until the root chain times it out.
+//
+// The same signed bytes are sent, never a new signature, so the root chain can not see two different
+// requests of this node for a round. A root node that already holds the request refuses the copy.
+func (c *BFTClientImpl) resendRequestLocked(ctx context.Context, luc *types.UnicityCertificate, tr *certification.TechnicalRecord) {
+	if c.conf == nil || !c.conf.ResendCertificationRequest {
+		return
+	}
+	sent := c.sentRequest
+	if sent == nil || c.proposedBlock == nil || sent.block != c.proposedBlock || tr == nil || sent.req.InputRecord.RoundNumber != tr.Round {
+		return
+	}
+	now := c.clock()
+	if sent.resends >= maxRequestResends || now.Sub(sent.sentAt) < c.resendInterval() {
+		return
+	}
+	sent.resends++
+	sent.sentAt = now
+	c.logger.WithContext(ctx).Info("Resending the outstanding certification request, the root chain still waits for its round",
+		"roundNumber", tr.Round,
+		"attempt", sent.resends)
+	if err := c.deliverRequest(ctx, sent.req, luc); err != nil {
+		metrics.BFTErrorsTotal.Inc()
+		c.logger.WithContext(ctx).Warn("Failed to resend the certification request",
+			"roundNumber", tr.Round,
+			"error", err.Error())
+	}
 }
 
 // referenceTimeFromUC returns the reference time a round following uc must pin:

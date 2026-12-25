@@ -1,3 +1,17 @@
+CHANGELOG ENTRY - 24 Dec 2026
+
+A lost certification request can be sent again (opt-in).
+
+- With BFT_RESEND_CERTIFICATION_REQUEST=true, the BFT client sends its outstanding certification request again when
+  the root chain repeats the certificate the client holds and still waits for that round. Without it, a request lost on
+  the way leaves the round standing until the root chain times it out.
+- The same signed bytes are sent, at most 10 times per request and at most once per fifth of the shard's T2 timeout
+  (5 seconds at most).
+- Set BFT_INACTIVITY_TIMEOUT (default 5s) well below the T2 timeout when enabling it, for example 1s for a T2 timeout
+  of 5 seconds. Otherwise the root chain times the round out before the resend.
+- Off by default. A root node that already holds the request refuses the copy and logs an error while the shard has no
+  quorum yet. Check that against the root nodes in use before enabling it.
+
 CHANGELOG ENTRY - 23 Dec 2026
 
 Unicity certificates are checked against the shard configuration.
