@@ -200,6 +200,20 @@ func (suite *ParentRoundManagerTestSuite) TestReplacedRoundDoesNotSubmitItsWaiti
 	suite.Require().EqualValues(200, client.proposals[0].ReferenceTime)
 }
 
+// A certificate for a round that is over starts no round, but its reference time is recorded for later
+// ones. The running round keeps the reference time it was started with.
+func (suite *ParentRoundManagerTestSuite) TestProposalKeepsTheReferenceTimeOfItsRound() {
+	ctx := context.Background()
+	prm, client := suite.newActiveParent(100 * time.Millisecond)
+	defer prm.Stop(ctx)
+	suite.Require().NoError(client.startRound(ctx, prm, 5, 100))
+	suite.Require().NoError(client.startRound(ctx, prm, 4, 300))
+	suite.Require().EqualValues(300, prm.lastReferenceTime())
+	suite.Require().Eventually(func() bool { return len(client.proposed()) == 1 }, 5*time.Second, 5*time.Millisecond)
+	suite.Require().EqualValues(5, client.proposed()[0].Index.Uint64())
+	suite.Require().EqualValues(100, client.proposed()[0].ReferenceTime)
+}
+
 // Certificates that repeat faster than the collect phase must not put off the proposal forever.
 func (suite *ParentRoundManagerTestSuite) TestRepeatedStartsKeepTheCollectDeadline() {
 	ctx := context.Background()
