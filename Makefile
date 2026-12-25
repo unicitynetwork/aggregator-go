@@ -50,7 +50,7 @@ test-docker-rocksdb:
 # e2e_bft, is a long measurement and runs only when asked for:
 #   scripts/test-in-docker.sh go test -tags e2e_bft -run TestBFTIntegratedMeasurement -timeout 70m ./test/integration/
 test-docker-e2e:
-	@scripts/test-in-docker.sh go test -tags e2e_bft -run '^(TestBFTShardingE2E|TestBFTConsolidationE2E)$$' -timeout 30m ./test/integration/
+	@scripts/test-in-docker.sh go test -tags e2e_bft -run '^(TestBFTShardingE2E|TestBFTConsolidationE2E|TestBFTParentE2E)$$' -timeout 30m ./test/integration/
 
 # The default suite, the rocksdb-gated tests and the e2e_bft tests
 test-docker-all: test-docker test-docker-rocksdb test-docker-e2e
