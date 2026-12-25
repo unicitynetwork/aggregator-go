@@ -1,6 +1,7 @@
 package authorityfixture
 
 import (
+	"bytes"
 	"encoding/hex"
 	"os"
 	"path/filepath"
@@ -45,6 +46,9 @@ func TestAuthoritiesMatchTheirSources(t *testing.T) {
 				require.Equal(t, v1.EpochStart, v2.EpochStart)
 				require.Equal(t, v1.RootNodes, v2.RootNodes)
 				require.Equal(t, v1.QuorumThreshold, v2.QuorumThreshold)
+				// By content: version 1 may hold an empty value where version 2 has none.
+				require.True(t, bytes.Equal(v1.StateHash, v2.StateHash), "state hash")
+				require.True(t, bytes.Equal(v1.ChangeRecordHash, v2.ChangeRecordHash), "change record hash")
 			}
 
 			bundle, err := os.ReadFile(filepath.Join(testdata, Dir, a.File))
