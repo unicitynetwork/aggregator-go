@@ -10,6 +10,10 @@ A parent aggregator recovers a certified round with shard updates after a restar
 - A child submits its root to the parent again after each SHARDING_CHILD_PARENT_POLL_TIMEOUT without a proof. A parent
   that restarts loses the roots it has accepted and not yet proposed.
 - Upgrade: nothing to set. Proposals are rows of the blocks collection with status "proposed" and the field shardRoots.
+- Going back to an earlier version: stop all parent nodes and delete the rows with finalized: false from the parent's
+  blocks collection before the earlier version starts. It cannot finalize a block whose number has a proposal row and
+  fails with a duplicate key. The same happens when an HA node that still runs the earlier version becomes the leader,
+  so upgrade all parent nodes before relying on failover.
 
 CHANGELOG ENTRY - 24 Dec 2026
 
