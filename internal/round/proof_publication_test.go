@@ -340,3 +340,34 @@ func (s *ProofPublicationStartupSuite) Test1_StartupPublishesValidatedCurrentSta
 	_, err = cat2.AcquireRoot(ctx, []byte{1, 2, 3})
 	require.ErrorIs(t, err, proofview.ErrViewNotRetained, "history is not rebuilt from storage")
 }
+
+// A certified empty round is published like any other finalized block.
+func (s *ProofPublicationSuite) Test5_EmptyDurableRecoveryPublishes() {
+	t := s.T()
+	ctx := context.Background()
+	rm, cat := s.newRM()
+
+	snapshot := testRMSnapshot(t, ctx, rm)
+	rootHex := testSnapshotRootHex(t, ctx, snapshot)
+	snapshot.Discard(ctx)
+	root, err := api.NewHexBytesFromString(rootHex)
+	require.NoError(t, err)
+	f := prooftest.New(t, 2, 915, root, 995)
+	uc, err := types.Cbor.Marshal(f.UC)
+	require.NoError(t, err)
+	block := models.NewBlock(api.NewBigInt(big.NewInt(915)), "unicity", 0, "1.0", "mainnet", root, api.HexBytes{}, api.NewHexBytes(uc), 1755000000)
+	block.Status = models.FinalityStatusProposed
+	block.ProposalID = "pp5-empty"
+	require.NoError(t, s.storage.BlockStorage().Store(ctx, block))
+
+	recovered, err := rm.FinalizeCertifiedProposal(ctx, block.Index, block.RootHash, api.NewHexBytes(uc), nil)
+	require.NoError(t, err)
+	require.True(t, recovered)
+
+	l, err := cat.AcquireLatest(ctx)
+	require.NoError(t, err)
+	defer l.Release()
+	require.Equal(t, []byte(root), l.Root())
+	require.Equal(t, uc, []byte(l.UC()))
+	require.EqualValues(t, 915, l.Block().Number.Uint64())
+}

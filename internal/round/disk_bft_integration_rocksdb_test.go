@@ -26,7 +26,7 @@ import (
 func TestDiskSMTBFTShardEmptyRoundCommitsMetadataOnly(t *testing.T) {
 	ctx := context.Background()
 	cfg := testDiskBFTShardConfig(t, "disk_empty_round")
-	rm, _ := newTestDiskBFTShardRoundManager(t, ctx, cfg)
+	rm, storage := newTestDiskBFTShardRoundManager(t, ctx, cfg)
 
 	before := testDiskStoreCounters(t, ctx, rm)
 	block, dropped := finalizeManualDiskRound(t, ctx, rm, 1, nil)
@@ -44,6 +44,24 @@ func TestDiskSMTBFTShardEmptyRoundCommitsMetadataOnly(t *testing.T) {
 	require.NotNil(t, state.BlockNumber)
 	require.EqualValues(t, 1, state.BlockNumber.Int64())
 	require.Equal(t, block.RootHash, api.HexBytes(state.RootHash))
+
+	// A second empty round can already be finalized by the other leader.
+	// Reconcile the local RocksDB metadata without changing any tree nodes.
+	external := models.NewBlock(api.NewBigIntFromUint64(2), "unicity", 0, "1.0", "test",
+		block.RootHash, block.RootHash, []byte{1}, 1755000001)
+	external.Finalized, external.Status = true, models.FinalityStatusFinalized
+	require.NoError(t, storage.BlockStorage().Store(ctx, external))
+	recovered, err := rm.FinalizeCertifiedProposal(ctx, external.Index, external.RootHash, external.UnicityCertificate, nil)
+	require.NoError(t, err)
+	require.True(t, recovered)
+	reconciled := testDiskStoreCounters(t, ctx, rm)
+	require.Equal(t, after.NodeSets, reconciled.NodeSets)
+	require.Equal(t, after.NodeDeletes, reconciled.NodeDeletes)
+	require.Equal(t, after.MetaSets+2, reconciled.MetaSets)
+	state, err = rm.smtBackend.CommittedState(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, state.BlockNumber.Uint64())
+	require.Equal(t, []byte(block.RootHash), state.RootHash)
 }
 
 func TestDiskSMTBFTShardPendingAlignmentWithDuplicateFiltering(t *testing.T) {

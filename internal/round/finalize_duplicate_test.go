@@ -83,7 +83,7 @@ func storeDurableProposalForCurrentRound(t *testing.T, ctx context.Context, rm *
 	block.ProposalID = rm.currentRound.ProposalID
 	records, err := rm.proposalRecordsForRound(rm.currentRound, block.Index)
 	require.NoError(t, err)
-	require.NoError(t, rm.storeProposedBlockAndRecords(ctx, block, records))
+	require.NoError(t, rm.storeProposedBlockAndRecords(ctx, block, records, false))
 	return records
 }
 

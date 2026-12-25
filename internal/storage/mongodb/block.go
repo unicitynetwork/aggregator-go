@@ -54,8 +54,51 @@ func (bs *BlockStorage) Store(ctx context.Context, block *models.Block) error {
 	if err != nil {
 		return fmt.Errorf("failed to convert block to bson: %w", err)
 	}
-	_, err = bs.collection.InsertOne(ctx, blockBSON)
+	if block.Status == models.FinalityStatusProposed && !block.Finalized {
+		// The same round may be rebuilt after its uncertified proposal was
+		// abandoned. A live or finalized row still conflicts on the unique index.
+		filter := bson.M{"index": blockBSON.Index, "finalized": false, "status": models.FinalityStatusAbandoned}
+		_, err = bs.collection.ReplaceOne(ctx, filter, blockBSON, options.Replace().SetUpsert(true))
+	} else {
+		_, err = bs.collection.InsertOne(ctx, blockBSON)
+	}
 	if err != nil {
+		if mongo.IsDuplicateKeyError(err) {
+			return fmt.Errorf("block already exists: %w", interfaces.ErrDuplicateKey)
+		}
+		return fmt.Errorf("failed to store block: %w", err)
+	}
+	return nil
+}
+
+// StoreParentProposal stores the proposal of a parent round. It takes the place of an earlier proposal
+// of the round that can no longer be certified: an abandoned one, or one with an older reference time.
+// A finalized block, or another proposal with the same or a newer reference time, is kept and reported
+// as ErrDuplicateKey.
+func (bs *BlockStorage) StoreParentProposal(ctx context.Context, block *models.Block) error {
+	return bs.replaceUnfinalized(ctx, block, bson.M{"$or": bson.A{
+		bson.M{"status": models.FinalityStatusAbandoned},
+		bson.M{"referenceTime": bson.M{"$lt": block.ReferenceTime}},
+		bson.M{"referenceTime": block.ReferenceTime, "rootHash": block.RootHash.String()},
+	}})
+}
+
+// StoreFinalizedParentBlock stores a certified parent block in place of any proposal of its round. A
+// finalized block is kept and reported as ErrDuplicateKey.
+func (bs *BlockStorage) StoreFinalizedParentBlock(ctx context.Context, block *models.Block) error {
+	return bs.replaceUnfinalized(ctx, block, bson.M{})
+}
+
+// replaceUnfinalized replaces the unfinalized row of the block number that matches filter, or inserts
+// the block. The unique index on the number refuses the insert when the row does not match.
+func (bs *BlockStorage) replaceUnfinalized(ctx context.Context, block *models.Block, filter bson.M) error {
+	blockBSON, err := block.ToBSON()
+	if err != nil {
+		return fmt.Errorf("failed to convert block to bson: %w", err)
+	}
+	filter["index"] = blockBSON.Index
+	filter["finalized"] = false
+	if _, err := bs.collection.ReplaceOne(ctx, filter, blockBSON, options.Replace().SetUpsert(true)); err != nil {
 		if mongo.IsDuplicateKeyError(err) {
 			return fmt.Errorf("block already exists: %w", interfaces.ErrDuplicateKey)
 		}
@@ -483,6 +526,14 @@ func (bs *BlockStorage) GetUnfinalized(ctx context.Context) ([]*models.Block, er
 // the UC, so a stored view can only belong to the stored UC bytes.
 func certificateUpdate(block *models.Block, set bson.M) bson.M {
 	set["unicityCertificate"] = block.UnicityCertificate.String()
+	if fragment := block.ParentFragment; fragment != nil {
+		// A child block holds one parent proof: the fragment leads to the root of this certificate.
+		set["parentFragment"] = models.ParentFragmentBSON{
+			CertificateBytes: fragment.CertificateBytes,
+			ShardLeafValue:   fragment.ShardLeafValue,
+		}
+		set["parentBlockNumber"] = block.ParentBlockNumber
+	}
 	update := bson.M{}
 	if len(block.PartitionView) > 0 {
 		set["partitionView"] = block.PartitionView.String()

@@ -342,6 +342,9 @@ func (ars *AggregatorRecordStorage) GetByBlockNumberAndProposalIDAnyFinalization
 		"blockNumber": bigIntToDecimal128(blockNumber),
 		"proposalId":  proposalID,
 	}
+	if proposalID == "" {
+		filter["proposalId"] = bson.M{"$in": bson.A{"", nil}}
+	}
 	return ars.findByBlockFilter(ctx, filter, false)
 }
 
@@ -354,6 +357,9 @@ func (ars *AggregatorRecordStorage) DeleteByBlockNumberAndProposalID(
 	filter := bson.M{
 		"blockNumber": bigIntToDecimal128(blockNumber),
 		"proposalId":  proposalID,
+	}
+	if proposalID == "" {
+		filter["proposalId"] = bson.M{"$in": bson.A{"", nil}}
 	}
 	if _, err := ars.collection.DeleteMany(ctx, filter); err != nil {
 		return fmt.Errorf("failed to delete aggregator records by block and proposal: %w", err)

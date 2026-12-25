@@ -1,3 +1,29 @@
+CHANGELOG ENTRY - 25 Dec 2026
+
+A parent aggregator recovers a certified round with shard updates after a restart.
+
+- A parent stored the shard roots of a round only when it finalized the round. If it stopped after the root chain had
+  certified the round and before that, the shard roots were lost and it could certify nothing more. It now stores its
+  proposal with the shard roots before it sends the certification request, and finalizes the round from the certificate
+  after the restart. A proposal that is not certified yet is sent again.
+- A parent whose state is not the certified one reports that it is not ready, and takes no shard roots.
+- A child submits its root to the parent again after each SHARDING_CHILD_PARENT_POLL_TIMEOUT without a proof. A parent
+  that restarts loses the roots it has accepted and not yet proposed.
+- Upgrade: nothing to set. Proposals are rows of the blocks collection with status "proposed" and the field shardRoots.
+- Going back to an earlier version: stop all parent nodes and delete the rows with finalized: false from the parent's
+  blocks collection before the earlier version starts. It cannot finalize a block whose number has a proposal row and
+  fails with a duplicate key. The same happens when an HA node that still runs the earlier version becomes the leader,
+  so upgrade all parent nodes before relying on failover.
+
+CHANGELOG ENTRY - 24 Dec 2026
+
+A parent aggregator certifies rounds with real BFT.
+
+- A parent (SHARDING_MODE=parent) with BFT_ENABLED=true hung on its first certificate and certified nothing. Its
+  rounds now run in the background, so the certificate handler returns before the round sends its proposal.
+- When a round times out, the next one takes over its shard updates. A replaced round stops.
+- Upgrade: nothing to set. Standalone, child and bft-shard nodes, and a parent with the BFT stub, are not affected.
+
 CHANGELOG ENTRY - 23 Dec 2026
 
 Unicity certificates are checked against the shard configuration.
