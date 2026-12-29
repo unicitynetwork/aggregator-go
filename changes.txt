@@ -1,3 +1,12 @@
+CHANGELOG ENTRY - 24 Dec 2026
+
+A parent aggregator certifies rounds with real BFT.
+
+- A parent (SHARDING_MODE=parent) with BFT_ENABLED=true hung on its first certificate and certified nothing. Its
+  rounds now run in the background, so the certificate handler returns before the round sends its proposal.
+- When a round times out, the next one takes over its shard updates. A replaced round stops.
+- Upgrade: nothing to set. Standalone, child and bft-shard nodes, and a parent with the BFT stub, are not affected.
+
 CHANGELOG ENTRY - 23 Dec 2026
 
 Unicity certificates are checked against the shard configuration.
