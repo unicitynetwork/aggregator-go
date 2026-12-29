@@ -22,4 +22,11 @@ func TestCertificateUpdatePairsViewWithUC(t *testing.T) {
 	u = certificateUpdate(block, bson.M{"finalized": true})
 	require.Equal(t, bson.M{"finalized": true, "unicityCertificate": "aa", "partitionView": "0102"}, u["$set"])
 	require.NotContains(t, u, "$unset")
+
+	// A child block gets the parent fragment of the same proof.
+	block.ParentFragment = &api.ParentInclusionFragment{CertificateBytes: []byte{3}, ShardLeafValue: []byte{4}}
+	block.ParentBlockNumber = 5
+	set := certificateUpdate(block, bson.M{})["$set"].(bson.M)
+	require.Equal(t, models.ParentFragmentBSON{CertificateBytes: []byte{3}, ShardLeafValue: []byte{4}}, set["parentFragment"])
+	require.Equal(t, uint64(5), set["parentBlockNumber"])
 }

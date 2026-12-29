@@ -137,6 +137,8 @@ type Options struct {
 	// Unpinned drops the admitted topology of the context: the scheme and the
 	// configuration hashes are then those committed by the authenticated seal.
 	Unpinned bool
+	// TrustBase replaces the trust base of the case, for example by the same authority in another version.
+	TrustBase types.RootTrustBase
 }
 
 // EvaluateWith is Evaluate with options.
@@ -144,6 +146,9 @@ func EvaluateWith(files Files, opts Options) (*Result, error) {
 	l, err := Load(files)
 	if err != nil {
 		return nil, err
+	}
+	if opts.TrustBase != nil {
+		l.TrustBase = opts.TrustBase
 	}
 	if opts.Unpinned {
 		l.Policy.Topology = types.PartitionViewTopology{}
@@ -253,7 +258,7 @@ func EvaluateWith(files Files, opts Options) (*Result, error) {
 // Loaded is a decoded case: everything a consumer needs to run the pipeline.
 type Loaded struct {
 	Context   Context
-	TrustBase *types.RootTrustBaseV1
+	TrustBase types.RootTrustBase
 	Policy    consolidation.Policy
 	Input     *consolidation.Input
 	Evidence  []consolidation.Evidence
@@ -269,10 +274,11 @@ func Load(files Files) (*Loaded, error) {
 			return nil, err
 		}
 	}
-	l.TrustBase = &types.RootTrustBaseV1{}
-	if err := l.TrustBase.UnmarshalCBOR(files[l.Context.TrustBase]); err != nil {
+	tb := &types.RootTrustBaseV1{}
+	if err := tb.UnmarshalCBOR(files[l.Context.TrustBase]); err != nil {
 		return nil, fmt.Errorf("trust base: %w", err)
 	}
+	l.TrustBase = tb
 	var err error
 	if l.Policy, err = policyOf(&l.Context); err != nil {
 		return nil, err

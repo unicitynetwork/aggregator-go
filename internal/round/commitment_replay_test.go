@@ -74,7 +74,7 @@ func TestMongoCommitmentReplaysAfterAbandonedProposal(t *testing.T) {
 	require.Equal(t, smtbackend.RejectLeafModification, drops[0].reason)
 	cp.resolveDropped(ctx, drops)
 
-	require.NoError(t, rm.AbandonDurableProposal(ctx, block.Index, block.RootHash))
+	require.NoError(t, rm.AbandonDurableProposal(ctx, block))
 	require.ErrorContains(t, setBlockFinalizingWithCertificate(ctx, storage, block), "abandoned")
 	require.ErrorContains(t, setBlockFinalizedWithCertificate(ctx, storage, block), "abandoned")
 	rm.currentRound.Snapshot.Discard(ctx)
@@ -94,7 +94,7 @@ func TestMongoCommitmentReplaysAfterAbandonedProposal(t *testing.T) {
 	takeover.config = &config.Config{}
 	takeover.stateTracker = state.NewSyncStateTracker()
 	certified := finalizeReplay(t, takeover, 2, 1001, replay)
-	require.NoError(t, rm.AbandonDurableProposal(ctx, certified.Index, certified.RootHash))
+	require.NoError(t, rm.AbandonDurableProposal(ctx, certified))
 	record, err = storage.AggregatorRecordStorage().GetByStateID(ctx, commitment.StateID)
 	require.NoError(t, err)
 	require.NotNil(t, record)
