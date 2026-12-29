@@ -10,13 +10,17 @@ import (
 
 	"github.com/stretchr/testify/require"
 	bfttypes "github.com/unicitynetwork/bft-go-base/types"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 
 	"github.com/unicitynetwork/aggregator-go/internal/config"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
 // TestBFTParentE2E runs a parent aggregator with two children under a real bft-core root node. The
-// parent has to certify round after round, also after a restart, and the children have to get proofs
+// parent has to certify round after round, also after a restart in the middle of a round, and the children have to get proofs
 // through it.
 func TestBFTParentE2E(t *testing.T) {
 	ctx := t.Context()
@@ -71,5 +75,50 @@ func TestBFTParentE2E(t *testing.T) {
 	var height api.GetBlockHeightResponse
 	require.NoError(t, json.Unmarshal(mustRPCCall(t, parentURL, "get_block_height", nil), &height))
 	waitForBlock(t, parentURL, height.BlockNumber.Int64()+3, 60*time.Second)
+	certify()
+
+	// The parent stops after the root has certified a round with a new shard root and before the parent
+	// has finalized it. A validator that refuses new shard states keeps it from finalizing the round.
+	client, err := mongo.Connect(ctx, options.Client().ApplyURI(mongoURI))
+	require.NoError(t, err)
+	defer client.Disconnect(ctx)
+	db := client.Database("aggregator_bft_parent")
+	setValidator := func(validator bson.M) {
+		require.NoError(t, db.RunCommand(ctx, bson.D{{Key: "collMod", Value: "smt_nodes"}, {Key: "validator", Value: validator}}).Err())
+	}
+	known, err := db.Collection("smt_nodes").Distinct(ctx, "value", bson.M{})
+	require.NoError(t, err)
+	setValidator(bson.M{"value": bson.M{"$in": known}})
+	request := createCommitmentForShard(t, cfgForShard(2))
+	submitCertificationRequest(t, "http://localhost:9001", request)
+
+	type blockRow struct {
+		Index     primitive.Decimal128 `bson:"index"`
+		RootHash  string               `bson:"rootHash"`
+		Finalized bool                 `bson:"finalized"`
+	}
+	blocks := db.Collection("blocks")
+	var latest, proposal blockRow
+	unfinalized := func() bool { // reports the first proposal above the latest finalized block
+		byIndex := func(order int) *options.FindOneOptions { return options.FindOne().SetSort(bson.M{"index": order}) }
+		if blocks.FindOne(ctx, bson.M{"finalized": true}, byIndex(-1)).Decode(&latest) != nil {
+			return false
+		}
+		return blocks.FindOne(ctx, bson.M{"finalized": false, "index": bson.M{"$gt": latest.Index}}, byIndex(1)).Decode(&proposal) == nil &&
+			proposal.RootHash != latest.RootHash
+	}
+	require.Eventually(t, unfinalized, 60*time.Second, 50*time.Millisecond)
+	time.Sleep(5 * time.Second) // the root certifies a round in about a second
+	require.True(t, unfinalized(), "the round was finalized without its shard states")
+	parent.stop()
+	setValidator(bson.M{})
+
+	parent = startParent()
+	var recovered blockRow
+	require.Eventually(t, func() bool {
+		return blocks.FindOne(ctx, bson.M{"index": proposal.Index}).Decode(&recovered) == nil && recovered.Finalized
+	}, 60*time.Second, 200*time.Millisecond, "the certified round is not finalized after the restart")
+	require.Equal(t, proposal.RootHash, recovered.RootHash)
+	waitForValidProof(t, "http://localhost:9001", request, 60*time.Second)
 	certify()
 }

@@ -2,13 +2,17 @@ package round
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/unicitynetwork/bft-go-base/types"
+
 	"github.com/unicitynetwork/aggregator-go/internal/bft"
 	"github.com/unicitynetwork/aggregator-go/internal/models"
 	"github.com/unicitynetwork/aggregator-go/internal/smt"
+	"github.com/unicitynetwork/aggregator-go/internal/storage/interfaces"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 )
 
@@ -241,4 +245,192 @@ func (suite *ParentRoundManagerTestSuite) TestDeactivateStopsTheRunningRound() {
 	}
 	suite.Require().ErrorIs(client.startRound(ctx, prm, 2, 200), ErrDeactivated)
 	suite.Require().Empty(client.proposed())
+}
+
+// The proposal is stored with its shard updates before the request can reach the root chain, and the
+// certified block takes its place.
+func (suite *ParentRoundManagerTestSuite) TestProposalIsStoredBeforeItsRequest() {
+	ctx := context.Background()
+	prm, client := suite.newActiveParent(50 * time.Millisecond)
+	defer prm.Stop(ctx)
+	base := prm.parentSMT.GetRootHashRaw()
+
+	client.mu.Lock() // holds the request back
+	unlock := sync.OnceFunc(client.mu.Unlock)
+	defer unlock()
+	suite.Require().NoError(prm.StartNewRound(ctx, api.NewBigIntFromUint64(1), 100))
+	suite.Require().NoError(prm.SubmitShardRoot(ctx, models.NewShardRootUpdate(17, makeTestHash(0xB1))))
+	suite.Require().NoError(prm.SubmitShardRoot(ctx, models.NewShardRootUpdate(16, makeTestHash(0xA1))))
+	suite.Require().Eventually(func() bool { return client.waiting.Load() == 1 }, 5*time.Second, time.Millisecond)
+
+	stored, found, err := prm.LoadDurableProposal(ctx, api.NewBigIntFromUint64(1))
+	suite.Require().NoError(err)
+	suite.Require().True(found, "the request is sent before its proposal is stored")
+	suite.Require().Equal([]models.ShardRoot{{ShardID: 16, RootHash: makeTestHash(0xA1)}, {ShardID: 17, RootHash: makeTestHash(0xB1)}}, stored.ShardRoots)
+	suite.Require().Equal(base, []byte(stored.ProposalBaseRoot))
+	suite.Require().EqualValues(100, stored.ReferenceTime)
+	latest, err := suite.storage.BlockStorage().GetLatest(ctx)
+	suite.Require().NoError(err)
+	suite.Require().Nil(latest, "a proposal is not a finalized block")
+
+	unlock()
+	suite.Require().Eventually(func() bool { return len(client.proposed()) == 1 }, 5*time.Second, 5*time.Millisecond)
+	block := client.proposed()[0]
+	suite.Require().Equal([]byte(stored.RootHash), []byte(block.RootHash))
+	block.UnicityCertificate = []byte{1}
+	suite.Require().NoError(prm.FinalizeBlock(ctx, block))
+
+	_, found, err = prm.LoadDurableProposal(ctx, api.NewBigIntFromUint64(1))
+	suite.Require().NoError(err)
+	suite.Require().False(found)
+	latest, err = suite.storage.BlockStorage().GetLatest(ctx)
+	suite.Require().NoError(err)
+	suite.Require().Equal([]byte(block.RootHash), []byte(latest.RootHash))
+	suite.Require().Empty(latest.ShardRoots)
+}
+
+// A parent whose state is not the certified one cannot certify shard roots, so it does not take them.
+func (suite *ParentRoundManagerTestSuite) TestParentIsNotReadyBehindTheCertifiedState() {
+	ctx := context.Background()
+	prm, client := suite.newActiveParent(time.Millisecond)
+	defer prm.Stop(ctx)
+	prm.ready.Store(true)
+
+	client.refuse[1] = bft.ErrStaleCertificationRound
+	client.refuse[2] = fmt.Errorf("refused: %w", bft.ErrCertifiedStateMismatch)
+	suite.Require().NoError(client.startRound(ctx, prm, 1, 100))
+	suite.Require().Eventually(func() bool { return client.attempted(1) > 0 }, 5*time.Second, time.Millisecond)
+	suite.Require().Never(func() bool { return !prm.IsReady() }, 100*time.Millisecond, 5*time.Millisecond, "a stale request says nothing about the state")
+	suite.Require().NoError(client.startRound(ctx, prm, 2, 200))
+	suite.Require().Eventually(func() bool { return !prm.IsReady() }, 5*time.Second, time.Millisecond)
+	suite.Require().NoError(client.startRound(ctx, prm, 3, 300))
+	suite.Require().Eventually(prm.IsReady, 5*time.Second, time.Millisecond)
+}
+
+// The stub does not certify a proposal that a stopped parent left behind. The next start replaces it,
+// also when its reference time is ahead of the clock.
+func (suite *ParentRoundManagerTestSuite) TestActivationWithoutBFTReplacesALeftoverProposal() {
+	ctx := context.Background()
+	left := models.NewBlock(api.NewBigIntFromUint64(1), "unicity", 0, "1.0", "test", makeTestHash(1), nil, nil, uint64(time.Now().Add(time.Hour).Unix()))
+	left.Status = models.FinalityStatusProposed
+	suite.Require().NoError(suite.storage.BlockStorage().(parentBlockStorage).StoreParentProposal(ctx, left))
+
+	prm, err := NewParentRoundManager(ctx, suite.cfg, suite.logger, suite.storage, nil, suite.eventBus,
+		smt.NewThreadSafeSMT(smt.NewParentSparseMerkleTree(api.SHA256, suite.cfg.Sharding.ShardIDLength)), suite.storage.TrustBaseStorage())
+	suite.Require().NoError(err)
+	defer prm.Stop(ctx)
+	suite.Require().NoError(prm.Start(ctx))
+	suite.Require().NoError(prm.Activate(ctx))
+	suite.Require().Eventually(func() bool {
+		block, err := suite.storage.BlockStorage().GetByNumber(ctx, api.NewBigIntFromUint64(1))
+		return err == nil && block != nil
+	}, 10*time.Second, 20*time.Millisecond)
+}
+
+// Abandoning a proposal must not touch another one that has taken its place, for example the one of a
+// new leader.
+func (suite *ParentRoundManagerTestSuite) TestAbandonLeavesAReplacementAlone() {
+	ctx := context.Background()
+	prm, _ := suite.newActiveParent(time.Hour)
+	defer prm.Stop(ctx)
+	number := api.NewBigIntFromUint64(1)
+	store := func(root byte, referenceTime uint64) *models.Block {
+		block := models.NewBlock(number, "unicity", 0, "1.0", "test", makeTestHash(root), nil, nil, referenceTime)
+		suite.Require().NoError(prm.storeProposal(ctx, block, nil))
+		return block
+	}
+	old := store(1, 100)
+	replacement := store(2, 200)
+
+	suite.Require().NoError(prm.AbandonDurableProposal(ctx, old))
+	stored, found, err := prm.LoadDurableProposal(ctx, number)
+	suite.Require().NoError(err)
+	suite.Require().True(found)
+	suite.Require().Equal([]byte(replacement.RootHash), []byte(stored.RootHash))
+
+	suite.Require().NoError(prm.AbandonDurableProposal(ctx, replacement))
+	_, found, err = prm.LoadDurableProposal(ctx, number)
+	suite.Require().NoError(err)
+	suite.Require().False(found)
+}
+
+// After a restart the parent has no round until its stored proposal, which it has sent again, is
+// certified. The shard roots submitted until then belong to the next round.
+func (suite *ParentRoundManagerTestSuite) TestUpdatesBeforeTheFirstRoundAreKept() {
+	ctx := context.Background()
+	prm, client := suite.newActiveParent(time.Millisecond)
+	defer prm.Stop(ctx)
+	update := models.NewShardRootUpdate(16, makeTestHash(0xA1))
+	suite.Require().NoError(prm.SubmitShardRoot(ctx, update))
+	suite.Require().NoError(client.startRound(ctx, prm, 2, 100))
+	suite.Require().Eventually(func() bool { return len(client.proposed()) == 1 }, 5*time.Second, time.Millisecond)
+	suite.Require().Equal([]models.ShardRoot{{ShardID: 16, RootHash: update.RootHash}}, client.proposed()[0].ShardRoots)
+
+	suite.Require().NoError(prm.Deactivate(ctx))
+	suite.Require().Error(prm.SubmitShardRoot(ctx, update), "an inactive parent takes no shard roots")
+}
+
+// The transaction that finalizes a round can succeed without its reply arriving. The round is then tried
+// again from its proposal, and has to complete with the stored block.
+func (suite *ParentRoundManagerTestSuite) TestRoundFinalizedInStorageCanBeTriedAgain() {
+	ctx := context.Background()
+	prm, _ := suite.newActiveParent(time.Hour)
+	defer prm.Stop(ctx)
+	newBlock := func(root byte, certificate []byte) *models.Block {
+		return models.NewBlock(api.NewBigIntFromUint64(1), "unicity", 0, "1.0", "test", makeTestHash(root), nil, certificate, 100)
+	}
+	suite.Require().NoError(suite.storage.BlockStorage().(interface{ CreateIndexes(context.Context) error }).CreateIndexes(ctx))
+	suite.Require().NoError(prm.storeProposal(ctx, newBlock(1, nil), nil))
+	suite.Require().NoError(prm.storeFinalizedBlock(ctx, newBlock(1, []byte{1}), nil))
+
+	suite.Require().NoError(prm.storeProposal(ctx, newBlock(1, nil), nil))
+	suite.Require().NoError(prm.storeFinalizedBlock(ctx, newBlock(1, []byte{2}), nil))
+	suite.Require().ErrorIs(prm.storeProposal(ctx, newBlock(2, nil), nil), interfaces.ErrDuplicateKey)
+	stored, err := suite.storage.BlockStorage().GetByNumber(ctx, api.NewBigIntFromUint64(1))
+	suite.Require().NoError(err)
+	suite.Require().Equal([]byte{1}, []byte(stored.UnicityCertificate))
+}
+
+// Deactivation removes the round while the certificate handler may be finalizing it. The shard updates
+// then come from the stored proposal, or the block would be stored without them.
+func (suite *ParentRoundManagerTestSuite) TestFinalizeWithoutItsRoundUsesTheStoredProposal() {
+	ctx := context.Background()
+	prm, client := suite.newActiveParent(20 * time.Millisecond)
+	defer prm.Stop(ctx)
+	suite.Require().NoError(client.startRound(ctx, prm, 1, 100))
+	suite.Require().NoError(prm.SubmitShardRoot(ctx, models.NewShardRootUpdate(16, makeTestHash(0xA1))))
+	suite.Require().Eventually(func() bool { return len(client.proposed()) == 1 }, 5*time.Second, time.Millisecond)
+	block := client.proposed()[0]
+	uc, err := types.Cbor.Marshal(types.UnicityCertificate{InputRecord: &types.InputRecord{RoundNumber: 1, Hash: []byte(block.RootHash), Timestamp: 100}})
+	suite.Require().NoError(err)
+	block.UnicityCertificate = uc
+	suite.Require().NoError(prm.Deactivate(ctx))
+
+	suite.Require().NoError(prm.FinalizeBlock(ctx, block))
+	suite.Require().Equal([]byte(block.RootHash), prm.parentSMT.GetRootHashRaw())
+	nodes, err := suite.storage.SmtStorage().GetAll(ctx)
+	suite.Require().NoError(err)
+	suite.Require().Len(nodes, 1)
+	suite.Require().Equal(makeTestHash(0xA1), []byte(nodes[0].Value))
+}
+
+// Run with -race: a certificate commits one snapshot while a round adds its leaves to another.
+func (suite *ParentRoundManagerTestSuite) TestSnapshotsAreCommittedWhileLeavesAreAdded() {
+	prm, _ := suite.newActiveParent(time.Hour)
+	defer prm.Stop(context.Background())
+	run := func(shardID int, commit bool) {
+		for i := range 200 {
+			snapshot := prm.parentSMT.CreateSnapshot()
+			update := models.NewShardRootUpdate(shardID, makeTestHash(byte(i+1)))
+			suite.NoError(prm.addShardLeaves(snapshot, map[int]*models.ShardRootUpdate{shardID: update}))
+			if commit {
+				prm.commitSnapshot(snapshot)
+			}
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { defer wg.Done(); run(17, false) }()
+	run(16, true)
+	wg.Wait()
 }
