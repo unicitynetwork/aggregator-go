@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unicitynetwork/bft-go-base/types"
 
+	"github.com/unicitynetwork/aggregator-go/internal/authorityfixture"
 	"github.com/unicitynetwork/aggregator-go/internal/nifixture"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 	"github.com/unicitynetwork/aggregator-go/pkg/noninclusion"
@@ -75,11 +76,20 @@ func shardOf(t testing.TB, bits string) types.ShardID {
 	return id
 }
 
-func verifierFor(t testing.TB, cc corpusContext) *noninclusion.Verifier {
+func trustBaseBytes(t testing.TB, cc corpusContext) []byte {
 	tbBytes, err := os.ReadFile(filepath.Join(corpus, cc.TrustBase))
 	require.NoError(t, err)
+	return tbBytes
+}
+
+func verifierFor(t testing.TB, cc corpusContext) *noninclusion.Verifier {
 	tb := &types.RootTrustBaseV1{}
-	require.NoError(t, tb.UnmarshalCBOR(tbBytes))
+	require.NoError(t, tb.UnmarshalCBOR(trustBaseBytes(t, cc)))
+	return verifierWith(t, cc, tb)
+}
+
+func verifierWith(t testing.TB, cc corpusContext, tb types.RootTrustBase) *noninclusion.Verifier {
+	var err error
 	ctx := noninclusion.Context{
 		Shard:    shardOf(t, cc.Shard),
 		Resolver: func(*types.UnicitySeal) (types.RootTrustBase, error) { return tb, nil },
@@ -170,7 +180,20 @@ func requireExpected(t testing.TB, vec vector, res *noninclusion.Result, err err
 
 // The production codec and verifier reproduce the outcome, the queried state and every snapshot field of every
 // vector of the shared corpus, and no rejection exposes metadata.
-func TestCorpusOutcomes(t *testing.T) {
+func TestCorpusOutcomes(t *testing.T) { requireCorpusOutcomes(t, verifierFor) }
+
+// The same vectors under the same authorities as trust base v2 bundles.
+func TestCorpusOutcomesWithV2Authorities(t *testing.T) {
+	authorities, err := authorityfixture.Load("../../testdata")
+	require.NoError(t, err)
+	requireCorpusOutcomes(t, func(t testing.TB, cc corpusContext) *noninclusion.Verifier {
+		tb, err := authorities.For(trustBaseBytes(t, cc))
+		require.NoError(t, err)
+		return verifierWith(t, cc, tb)
+	})
+}
+
+func requireCorpusOutcomes(t *testing.T, verifierOf func(testing.TB, corpusContext) *noninclusion.Verifier) {
 	var contexts map[string]corpusContext
 	readJSON(t, "contexts.json", &contexts)
 	n := 0
@@ -182,7 +205,7 @@ func TestCorpusOutcomes(t *testing.T) {
 			name := dir + "/" + strings.TrimSuffix(e.Name(), ".json")
 			vec := loadVector(t, name)
 			t.Run(name, func(t *testing.T) {
-				res, err := verify(t, verifierFor(t, contexts[vec.Context]), vec)
+				res, err := verify(t, verifierOf(t, contexts[vec.Context]), vec)
 				requireExpected(t, vec, res, err)
 			})
 			seen[vec.Expected.Outcome]++

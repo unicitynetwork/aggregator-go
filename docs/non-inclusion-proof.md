@@ -83,3 +83,7 @@ read from the authenticated unicity certificate.
 * `Context.Partition` is removed: the partition is the constant `api.AggregationPartitionID` (7). `Verdict*` constants are renamed
   `Rejection*`, `VerdictOf` is `RejectionOf`, `Result.UC`, `Result.RootRound` and `Result.EmptyTree` are replaced by the immutable `Snapshot`.
 * The shared corpus is `testdata/non-inclusion/v2` (schema 2); `v1` is removed.
+* `testdata/authorities/v2` holds the authorities of this corpus and of `testdata/uc-consolidation/v1` as trust base v2
+  bundles. Its `manifest.json` maps each version 1 trust base to its bundle and pinned entry ID; every vector has the
+  same expected result under either. Each bundle holds one genesis entry with four members of weight 1, so a verifier
+  needs other vectors for a history of several signed entries and for unequal weights.

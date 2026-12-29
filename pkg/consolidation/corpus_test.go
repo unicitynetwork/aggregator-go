@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unicitynetwork/bft-go-base/types"
 
+	"github.com/unicitynetwork/aggregator-go/internal/authorityfixture"
 	"github.com/unicitynetwork/aggregator-go/internal/consolidationcorpus"
 	"github.com/unicitynetwork/aggregator-go/pkg/api"
 	"github.com/unicitynetwork/aggregator-go/pkg/consolidation"
@@ -315,6 +316,62 @@ func sortedKeys(m types.SignatureMap) string {
 	}
 	sort.Strings(k)
 	return strings.Join(k, ",")
+}
+
+// Every case has the same result, including the bytes of the assembled certificates and proofs, when its
+// authority is given as a trust base v2 bundle.
+func TestCorpusWithV2Authorities(t *testing.T) {
+	authorities, err := authorityfixture.Load("../../testdata")
+	require.NoError(t, err)
+	m, all := loadManifest(t)
+	base := caseFiles(all, "shards-4")
+	for _, c := range m.Cases {
+		t.Run(c.Name, func(t *testing.T) {
+			files := caseFiles(all, c.Name)
+			if c.Kind == "negative" {
+				var exp struct {
+					RemovedFiles []string `json:"removedFiles"`
+				}
+				require.NoError(t, files.Decode(consolidationcorpus.FileExpected, &exp))
+				changed := files
+				files = base.Clone()
+				for name, b := range changed {
+					files[name] = b
+				}
+				for _, name := range exp.RemovedFiles {
+					delete(files, name)
+				}
+			}
+			want, err := consolidationcorpus.Evaluate(files)
+			require.NoError(t, err)
+			tb, err := authorities.For(files[files.MustContext().TrustBase])
+			require.NoError(t, err)
+			got, err := consolidationcorpus.EvaluateWith(files, consolidationcorpus.Options{TrustBase: tb})
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+			require.Equal(t, c.Outcome, got.Outcome)
+
+			// the proofs of the bundle under the single proof verifier
+			l, err := consolidationcorpus.Load(files)
+			require.NoError(t, err)
+			requests := map[string][]*api.CertificationRequest{l.Input.Master.ShardID.String(): l.Input.Master.Requests}
+			for _, p := range l.Input.Peers {
+				requests[p.ShardID.String()] = p.Requests
+			}
+			for _, b := range got.Bundle {
+				id, err := consolidationcorpus.ParseShard(b.Shard)
+				require.NoError(t, err)
+				vctx := &api.VerifierContext{TrustBase: tb, PartitionID: api.AggregationPartitionID, ExpectedShardID: id,
+					ShardConfHash: l.Policy.Topology.ShardConfHashes[id.Key()]}
+				require.Len(t, requests[b.Shard], len(b.Proofs))
+				for i, h := range b.Proofs {
+					p, err := consolidationcorpus.DecodeProof(h)
+					require.NoError(t, err)
+					require.NoError(t, p.InclusionProof.Verify(requests[b.Shard][i], vctx))
+				}
+			}
+		})
+	}
 }
 
 func TestCorpusNegativeCases(t *testing.T) {
