@@ -643,6 +643,9 @@ func buildInclusionCert(branch *disk.Branch, key disk.Key, cert *api.InclusionCe
 	}
 }
 
+// BaseRoot returns the root on which the snapshot was created.
+func (s *Snapshot) BaseRoot() disk.Hash { return s.baseRoot }
+
 func (s *Snapshot) RootHash() disk.Hash {
 	if s == nil {
 		return disk.EmptyRootHash()

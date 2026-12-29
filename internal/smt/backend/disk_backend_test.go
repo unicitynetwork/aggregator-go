@@ -380,15 +380,18 @@ func TestDiskSnapshotForkCommitChain(t *testing.T) {
 
 	first, err := backend.CreateSnapshot(ctx)
 	require.NoError(t, err)
+	require.Equal(t, emptyRoot(t), first.BaseRoot())
 	firstLeaf := testLeafInput(1, 11)
 	firstResult, err := first.AddLeavesClassified(ctx, []LeafInput{firstLeaf})
 	require.NoError(t, err)
 
 	second, err := first.Fork(ctx)
 	require.NoError(t, err)
+	require.Equal(t, legacyRoot(t, []LeafInput{firstLeaf}), second.BaseRoot())
 	secondLeaf := testLeafInput(2, 22)
 	secondResult, err := second.AddLeavesClassified(ctx, []LeafInput{secondLeaf})
 	require.NoError(t, err)
+	require.Equal(t, legacyRoot(t, []LeafInput{firstLeaf}), second.BaseRoot())
 
 	require.NoError(t, first.Commit(ctx, CommitMetadata{BlockNumber: api.NewBigIntFromUint64(1), RootHash: firstResult.CandidateRoot}))
 	require.NoError(t, second.SetCommitTarget(ctx, backend))

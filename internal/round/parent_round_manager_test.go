@@ -3,6 +3,7 @@ package round
 import (
 	"bytes"
 	"context"
+	"math/big"
 	"testing"
 	"time"
 
@@ -502,6 +503,93 @@ func (suite *ParentRoundManagerTestSuite) TestReactivateDeactivatesPreviousActiv
 }
 
 // TestParentRoundManagerSuite runs the test suite
+// A parent that has certified only empty rounds stores no SMT nodes. After a restart, its empty tree
+// must be at the height of the latest finalized block: the BFT client proposes the next round only
+// when the committed height equals the round of the latest UC.
+func (suite *ParentRoundManagerTestSuite) TestRestartAfterOnlyEmptyRoundsRestoresTheCommittedHeight() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	newParent := func() *ParentRoundManager {
+		prm, err := NewParentRoundManager(ctx, suite.cfg, suite.logger, suite.storage, nil, suite.eventBus,
+			smt.NewThreadSafeSMT(smt.NewParentSparseMerkleTree(api.SHA256, suite.cfg.Sharding.ShardIDLength)), suite.storage.TrustBaseStorage())
+		suite.Require().NoError(err)
+		return prm
+	}
+
+	first := newParent()
+	suite.Require().NoError(first.Start(ctx))
+	suite.Require().NoError(first.Activate(ctx))
+	suite.Require().Eventually(func() bool {
+		block, err := suite.storage.BlockStorage().GetLatest(ctx)
+		return err == nil && block != nil && block.Index.Cmp(big.NewInt(2)) >= 0
+	}, 10*time.Second, 50*time.Millisecond, "the parent finalizes empty rounds")
+	suite.Require().NoError(first.Deactivate(ctx))
+	suite.Require().NoError(first.Stop(ctx))
+
+	latest, err := suite.storage.BlockStorage().GetLatest(ctx)
+	suite.Require().NoError(err)
+	smtNodes, err := suite.storage.SmtStorage().GetAll(ctx)
+	suite.Require().NoError(err)
+	suite.Require().Empty(smtNodes, "only empty rounds: no shard state is stored")
+
+	restarted := newParent()
+	defer restarted.Stop(ctx)
+	suite.Require().NoError(restarted.reconstructParentSMT(ctx))
+	root, height, err := restarted.CommittedRoot(ctx)
+	suite.Require().NoError(err)
+	suite.Require().NotNil(height, "the empty tree is at the height of the latest finalized block")
+	suite.Require().Equal(latest.Index.String(), height.String())
+	suite.Require().Equal([]byte(latest.RootHash), root)
+}
+
+func (suite *ParentRoundManagerTestSuite) TestReconstructionRefusesMissingShardStatesUnderANonEmptyRoot() {
+	ctx := context.Background()
+	block := models.NewBlock(api.NewBigIntFromUint64(1), "unicity", 0, "1.0", "test",
+		bytes.Repeat([]byte{0x11}, 32), nil, []byte{1}, 1755000000)
+	block.Status, block.Finalized = models.FinalityStatusFinalized, true
+	suite.Require().NoError(suite.storage.BlockStorage().Store(ctx, block))
+
+	prm, err := NewParentRoundManager(ctx, suite.cfg, suite.logger, suite.storage, nil, suite.eventBus,
+		smt.NewThreadSafeSMT(smt.NewParentSparseMerkleTree(api.SHA256, suite.cfg.Sharding.ShardIDLength)), suite.storage.TrustBaseStorage())
+	suite.Require().NoError(err)
+	defer prm.Stop(ctx)
+	err = prm.reconstructParentSMT(ctx)
+	suite.Require().ErrorContains(err, "root hash mismatch", "no shard states under a non-empty root is a storage fault")
+	_, height, err := prm.CommittedRoot(ctx)
+	suite.Require().NoError(err)
+	suite.Require().Nil(height, "no committed height is set")
+}
+
+// The root chain moves to the next round number when a round times out, so the block just before a
+// proposal may not exist. The proposal must then name the latest finalized block as its parent: the
+// BFT client refuses one whose parent is not the certified root.
+func (suite *ParentRoundManagerTestSuite) TestProposalAfterSkippedRoundExtendsTheLatestFinalizedBlock() {
+	ctx := context.Background()
+	tree := smt.NewThreadSafeSMT(smt.NewParentSparseMerkleTree(api.SHA256, suite.cfg.Sharding.ShardIDLength))
+	finalized := models.NewBlock(api.NewBigIntFromUint64(1), "unicity", 0, "1.0", "test",
+		api.HexBytes(tree.GetRootHashRaw()), nil, []byte{1}, 1755000000)
+	finalized.Status, finalized.Finalized = models.FinalityStatusFinalized, true
+	suite.Require().NoError(suite.storage.BlockStorage().Store(ctx, finalized))
+
+	prm, err := NewParentRoundManager(ctx, suite.cfg, suite.logger, suite.storage, nil, suite.eventBus, tree, suite.storage.TrustBaseStorage())
+	suite.Require().NoError(err)
+	defer prm.Stop(ctx)
+	client := newRecordingBFTClient()
+	prm.bftClient = client
+
+	for _, number := range []uint64{2, 3} { // round 2 is never finalized
+		suite.Require().NoError(prm.processRound(ctx, &ParentRound{
+			Number:    api.NewBigIntFromUint64(number),
+			Snapshot:  prm.parentSMT.CreateSnapshot(),
+			StartTime: time.Now(),
+		}))
+	}
+	suite.Require().Len(client.proposals, 2)
+	for _, proposal := range client.proposals {
+		suite.Require().Equal([]byte(finalized.RootHash), proposal.parentRootHash, "parent of proposal %d", proposal.blockNumber)
+	}
+}
+
 func TestParentRoundManagerSuite(t *testing.T) {
 	suite.Run(t, new(ParentRoundManagerTestSuite))
 }

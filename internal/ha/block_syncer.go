@@ -156,7 +156,7 @@ func (bs *BlockSyncer) onTick(ctx context.Context) error {
 		return fmt.Errorf("failed to query leader status: %w", err)
 	}
 	if !isLeader {
-		if err := bs.SyncToLatestBlock(ctx); err != nil {
+		if err := bs.syncToLatestBlock(ctx, true); err != nil {
 			return fmt.Errorf("failed to sync smt to latest block: %w", err)
 		}
 	}
@@ -164,11 +164,26 @@ func (bs *BlockSyncer) onTick(ctx context.Context) error {
 }
 
 func (bs *BlockSyncer) SyncToLatestBlock(ctx context.Context) error {
+	return bs.syncToLatestBlock(ctx, false)
+}
+
+func (bs *BlockSyncer) syncToLatestBlock(ctx context.Context, followerOnly bool) error {
 	release, err := bs.acquireSync(ctx)
 	if err != nil {
 		return err
 	}
 	defer release()
+
+	// Promotion may have finished while the follower tick waited for syncSem.
+	if followerOnly {
+		leader, err := bs.leaderSelector.IsLeader(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to recheck leader status: %w", err)
+		}
+		if leader {
+			return nil
+		}
+	}
 
 	latest, err := bs.storage.BlockStorage().GetLatest(ctx)
 	if err != nil {
