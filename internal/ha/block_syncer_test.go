@@ -107,6 +107,50 @@ func TestBlockSyncer(t *testing.T) {
 
 }
 
+type tickLeaderSelector struct {
+	mockLeaderSelector
+	checked chan struct{}
+}
+
+func (s *tickLeaderSelector) IsLeader(ctx context.Context) (bool, error) {
+	leader, err := s.mockLeaderSelector.IsLeader(ctx)
+	if !leader {
+		close(s.checked)
+	}
+	return leader, err
+}
+
+func TestBlockSyncerTickWaitsAcrossPromotion(t *testing.T) {
+	storage := testutil.SetupTestStorage(t, config.Config{})
+	root := createBlock(t, storage, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	selector := &tickLeaderSelector{checked: make(chan struct{})}
+	tracker := state.NewSyncStateTracker()
+	tree := smt.NewThreadSafeSMT(smt.NewSparseMerkleTree(api.SHA256, api.StateTreeKeyLengthBits))
+	syncer := NewBlockSyncer(testBlockSyncerLogger(t), selector, storage, smtbackend.NewMemoryBackend(tree), 0, time.Second, tracker)
+
+	release, err := syncer.acquireSync(ctx)
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() { done <- syncer.onTick(ctx) }()
+	select {
+	case <-selector.checked:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	selector.isLeader.Store(true)
+	release()
+	require.NoError(t, <-done)
+	require.Zero(t, tracker.GetLastSyncedBlock().Sign(), "a late follower tick must not replay as leader")
+
+	// Promotion must still sync explicitly while leader.
+	head, err := syncer.SyncToLatestFinalizedBlock(ctx)
+	require.NoError(t, err)
+	require.Equal(t, root, head.RootHash)
+	require.Equal(t, big.NewInt(1), tracker.GetLastSyncedBlock())
+}
+
 func TestBlockSyncerDiskReplaysNonEmptyBlockFromCommittedState(t *testing.T) {
 	ctx := t.Context()
 	fixture := newBlockSyncerFixture(t)

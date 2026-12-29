@@ -178,7 +178,7 @@ func (s *RecoveryTestSuite) TestDuplicateRedisEntriesWaitForFinalization() {
 	require.NoError(t, err)
 	block := models.NewBlock(rm.currentRound.Number, "unicity", 0, "1.0", "test", root, nil, nil, 1000)
 	storeDurableProposalForCurrentRound(t, s.ctx, rm, block)
-	require.NoError(t, rm.AbandonDurableProposal(s.ctx, block.Index, block.RootHash))
+	require.NoError(t, rm.AbandonDurableProposal(s.ctx, block))
 	rm.currentRound.Snapshot.Discard(s.ctx)
 	rm.clearProofPending()
 	deliveries, err = s.commitmentQueue.GetAllPending(s.ctx)
@@ -460,6 +460,89 @@ func (s *RecoveryTestSuite) Test04c_FinalizeCertifiedProposalFromDurableRecordsW
 	}
 }
 
+// A certified empty round: the proposal has no records and its root is the one already committed. Recovering it must still finalize the row, keep its
+// parent link and advance the committed height.
+func (s *RecoveryTestSuite) Test04cEmpty_FinalizeCertifiedEmptyProposal() {
+	t := s.T()
+
+	cfg := config.Config{
+		Database: config.DatabaseConfig{Database: "test_durable_empty_proposal_recovery"},
+		Processing: config.ProcessingConfig{
+			CommitmentStreamBufferSize: 16,
+			MaxCommitmentsPerRound:     1000,
+		},
+		Sharding: config.ShardingConfig{Mode: config.ShardingModeBFTShard},
+	}
+	rm, err := NewRoundManager(
+		s.ctx,
+		&cfg,
+		s.testLogger,
+		s.commitmentQueue,
+		s.storage,
+		nil,
+		state.NewSyncStateTracker(),
+		nil,
+		events.NewEventBus(s.testLogger),
+		smt.NewThreadSafeSMT(smt.NewSparseMerkleTree(api.SHA256, api.StateTreeKeyLengthBits)),
+		nil,
+	)
+	require.NoError(t, err)
+
+	snapshot, err := rm.smtBackend.CreateSnapshot(s.ctx)
+	require.NoError(t, err)
+	root, err := snapshot.RootHashRaw(s.ctx)
+	snapshot.Discard(s.ctx)
+	require.NoError(t, err)
+
+	parent := api.NewHexBytes(bytes.Repeat([]byte{0x7a}, api.SiblingSize))
+	block := models.NewBlock(api.NewBigInt(big.NewInt(44)), "unicity", 0, "1.0", "mainnet", api.HexBytes(root), parent, nil, 1755000000)
+	block.Finalized = false
+	block.Status = models.FinalityStatusProposed
+	block.ProposalID = "proposal-44-empty"
+	require.NoError(t, s.storage.BlockStorage().Store(s.ctx, block))
+	proposalUC := api.NewHexBytes([]byte{0x04, 0x0d})
+
+	recovered, err := rm.FinalizeCertifiedProposal(s.ctx, block.Index, block.RootHash, proposalUC, nil)
+	require.NoError(t, err)
+	require.True(t, recovered)
+
+	finalizedBlock, err := s.storage.BlockStorage().GetByNumber(s.ctx, block.Index)
+	require.NoError(t, err)
+	require.NotNil(t, finalizedBlock)
+	require.True(t, finalizedBlock.Finalized)
+	require.Equal(t, models.FinalityStatusFinalized, finalizedBlock.Status)
+	require.Equal(t, proposalUC, finalizedBlock.UnicityCertificate)
+	require.Equal(t, parent, finalizedBlock.PreviousBlockHash)
+	require.Equal(t, api.HexBytes(root), finalizedBlock.RootHash)
+
+	committedRoot, committedBlock, err := rm.CommittedRoot(s.ctx)
+	require.NoError(t, err)
+	require.NotNil(t, committedBlock)
+	require.EqualValues(t, 44, committedBlock.Uint64())
+	require.Equal(t, root, committedRoot)
+
+	// Restart a real manager over the finalized empty history and a fresh backend.
+	require.NoError(t, rm.Stop(s.ctx))
+	restarted, err := NewRoundManager(
+		s.ctx, &cfg, s.testLogger, s.commitmentQueue, s.storage, nil,
+		state.NewSyncStateTracker(), nil, events.NewEventBus(s.testLogger),
+		smt.NewThreadSafeSMT(smt.NewSparseMerkleTree(api.SHA256, api.StateTreeKeyLengthBits)), nil,
+	)
+	require.NoError(t, err)
+	require.NoError(t, restarted.Start(s.ctx))
+	t.Cleanup(func() { require.NoError(t, restarted.Stop(s.ctx)) })
+	restartedRoot, restartedBlock, err := restarted.CommittedRoot(s.ctx)
+	require.NoError(t, err)
+	require.Equal(t, root, restartedRoot)
+	require.NotNil(t, restartedBlock, "empty finalized history must restore the committed height")
+	require.EqualValues(t, 44, restartedBlock.Uint64())
+
+	// a second delivery of the same certificate is a no-op
+	recovered, err = restarted.FinalizeCertifiedProposal(s.ctx, block.Index, block.RootHash, proposalUC, nil)
+	require.NoError(t, err)
+	require.True(t, recovered)
+}
+
 func (s *RecoveryTestSuite) Test04d_AbandonDurableProposalFreesStateIDsForRestage() {
 	t := s.T()
 
@@ -489,7 +572,7 @@ func (s *RecoveryTestSuite) Test04d_AbandonDurableProposalFreesStateIDsForRestag
 	}))
 
 	rm := &RoundManager{storage: s.storage}
-	require.NoError(t, rm.AbandonDurableProposal(s.ctx, block.Index, block.RootHash))
+	require.NoError(t, rm.AbandonDurableProposal(s.ctx, block))
 
 	abandonedBlock, err := getBlockAnyFinalization(s.ctx, s.storage, block.Index)
 	require.NoError(t, err)

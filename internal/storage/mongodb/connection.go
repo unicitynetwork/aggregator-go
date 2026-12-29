@@ -378,7 +378,8 @@ const (
 // WithTransaction executes a function within a MongoDB transaction with limited attempts.
 // Transient errors retry the transaction; unknown commit results retry only the commit.
 func (s *Storage) WithTransaction(ctx context.Context, fn func(context.Context) error) error {
-	const maxAttempts = 3
+	const maxAttempts = 5
+	const maxCommitAttempts = 3
 
 	session, err := s.client.StartSession()
 	if err != nil {
@@ -388,6 +389,20 @@ func (s *Storage) WithTransaction(ctx context.Context, fn func(context.Context) 
 
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if attempt > 1 {
+			// A recently cancelled competing transaction may still hold its
+			// write locks. Retrying immediately can exhaust all attempts.
+			timer := time.NewTimer(time.Duration(attempt-1) * 20 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		err = session.StartTransaction()
 		if err != nil {
 			return fmt.Errorf("failed to start transaction: %w", err)
@@ -398,8 +413,15 @@ func (s *Storage) WithTransaction(ctx context.Context, fn func(context.Context) 
 		})
 
 		if err != nil {
-			// Abort the transaction on error
-			_ = session.AbortTransaction(ctx)
+			// The callback may have been cancelled after taking write locks.
+			// Give the server a bounded chance to release them even when the
+			// caller's round context has already been cancelled.
+			abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			_ = session.AbortTransaction(abortCtx)
+			cancel()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 
 			// Check if this is a transient error that we should retry.
 			// Storage methods wrap driver errors with %w for context, so use
@@ -413,7 +435,7 @@ func (s *Storage) WithTransaction(ctx context.Context, fn func(context.Context) 
 		}
 
 		// Try to commit with retry for unknown commit result
-		for commitAttempt := 1; commitAttempt <= maxAttempts; commitAttempt++ {
+		for commitAttempt := 1; commitAttempt <= maxCommitAttempts; commitAttempt++ {
 			err = session.CommitTransaction(ctx)
 			if err == nil {
 				return nil // Success
@@ -428,13 +450,13 @@ func (s *Storage) WithTransaction(ctx context.Context, fn func(context.Context) 
 			// UnknownTransactionCommitResult - retry just the commit
 			if hasMongoErrorLabel(err, labelUnknownTransactionCommit) &&
 				!isMongoMaxTimeMSExpiredError(err) &&
-				commitAttempt < maxAttempts {
+				commitAttempt < maxCommitAttempts {
 				lastErr = err
 				continue // Retry commit
 			}
 
 			return fmt.Errorf("transaction commit failed (attempt %d/%d, commit %d/%d): %w",
-				attempt, maxAttempts, commitAttempt, maxAttempts, err)
+				attempt, maxAttempts, commitAttempt, maxCommitAttempts, err)
 		}
 
 		// The commit loop reaches here only for a transient error that requires

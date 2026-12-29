@@ -804,6 +804,10 @@ func (s *precollectorErrorSnapshot) AddLeavesClassified(context.Context, []smtba
 	return smtbackend.BatchApplyResult{}, nil
 }
 
+func (s *precollectorErrorSnapshot) BaseRoot() []byte {
+	return make([]byte, api.StateTreeKeyLengthBytes)
+}
+
 func (s *precollectorErrorSnapshot) RootHashRaw(context.Context) ([]byte, error) {
 	return make([]byte, api.StateTreeKeyLengthBytes), nil
 }
