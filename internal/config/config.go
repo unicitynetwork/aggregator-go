@@ -400,6 +400,9 @@ type BFTConfig struct {
 	HeartbeatInterval time.Duration `mapstructure:"heartbeat_interval"`
 	// InactivityTimeout duration of inactivity after which a new handshake must be sent.
 	InactivityTimeout time.Duration `mapstructure:"inactivity_timeout"`
+	// ResendCertificationRequest (BFT_RESEND_CERTIFICATION_REQUEST) sends the outstanding certification
+	// request again, bounded, when the root chain repeats the held certificate and still waits for it.
+	ResendCertificationRequest bool `mapstructure:"resend_certification_request"`
 
 	// BFT node REST api address
 	RPCAddress string `mapstructure:"rpc_address"`
@@ -581,6 +584,7 @@ func Load() (*Config, error) {
 		BootstrapConnectRetryDelay: getEnvIntOrDefault("BFT_BOOTSTRAP_CONNECT_RETRY_DELAY", 5),
 		HeartbeatInterval:          getEnvDurationOrDefault("BFT_HEARTBEAT_INTERVAL", "1s"),
 		InactivityTimeout:          getEnvDurationOrDefault("BFT_INACTIVITY_TIMEOUT", "5s"),
+		ResendCertificationRequest: getEnvBoolOrDefault("BFT_RESEND_CERTIFICATION_REQUEST", false),
 	}
 	if config.BFT.Enabled {
 		config.BFT.KeyConf = config.Signing.KeyConf
